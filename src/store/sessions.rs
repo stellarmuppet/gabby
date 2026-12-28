@@ -461,6 +461,37 @@ impl PersonaStore {
         self.get_session(session_id)
     }
 
+    /// Replace a session's metadata map (used for session-level settings such
+    /// as a voice tweak or turn-signal overrides). Logs `session.updated`.
+    pub fn update_session_metadata(
+        &self,
+        session_id: &str,
+        metadata: &Map<String, Value>,
+    ) -> Result<SessionRecord, StoreError> {
+        validate_id("session", session_id)?;
+        let now = now_rfc3339();
+        let metadata_json = serde_json::to_string(metadata)?;
+        {
+            let guard = self.lock()?;
+            let updated = guard.execute(
+                "UPDATE sessions SET metadata_json = ?1, updated_at = ?2 WHERE session_id = ?3",
+                params![metadata_json, now, session_id],
+            )?;
+            if updated == 0 {
+                return Err(StoreError::NotFound(format!(
+                    "session {session_id} not found"
+                )));
+            }
+        }
+        let keys: Vec<&String> = metadata.keys().collect();
+        self.append_session_event(
+            session_id,
+            "session.updated",
+            serde_json::json!({"metadata_keys": keys}),
+        )?;
+        self.get_session(session_id)
+    }
+
     fn validate_owned_chat(&self, conn: &rusqlite::Connection, session_id: Option<&str>) -> Result<(), StoreError> {
         let Some(owned) = session_id else {
             return Ok(());

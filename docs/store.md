@@ -82,6 +82,11 @@ with history sha256/snapshot path/checkpoint/token count/parent rev),
   `context_rev`/token count/checkpoint transactionally, logs `context.committed`.
   Compaction commits archive the previous history to
   `history-archive/<old_rev>.jsonl`. Failures keep old history effective.
+- `update_session_metadata` replaces the session metadata map atomically and
+  logs `session.updated` (used by `session_settings` voice/turn-signal tweaks).
+- Text turns use an immutable `agent_correction` revision with
+  `source_model:"user"` and metadata `origin:"user_text"`/`input_kind:"text"`
+  (schema v1's revision-kind constraint stays unchanged).
 - Read APIs: `read_history`, `read_history_snapshot`, `read_session_events`,
   `list_context_revisions`, `archive_history_snapshot`.
 - `fork_session`: copies source snapshot(s) up to the chosen `context_rev`

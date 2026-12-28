@@ -12,13 +12,13 @@ use gabby::daemons::{
     bind_unix_listener, encode_wav_pcm16, parse_wav_pcm16, serve_http, serve_unix, Gateway,
     GatewayOptions,
 };
-use gabby::loom::{CancelToken, FakeLoom, LoomHttpClient};
+use gabby::loom::{CancelToken, FakeChatResponse, FakeLoom, LoomHttpClient};
 use gabby::protocol::records::{AssistantHistory, HistoryRecord, SessionEvent};
 use gabby::protocol::view::SessionView;
 use gabby::protocol::wire::{
     ClientMessage, Command, ServerMessage, PROTOCOL_VERSION,
 };
-use gabby::store::{open_persona, CommitContextRequest, ContextRevisionKind};
+use gabby::store::{open_persona, CommitContextRequest, ContextRevisionKind, NewUtterance};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -372,6 +372,30 @@ async fn http_static_health_protocol_and_public_ui_only() {
     assert!(js.contains("transcript_quality"));
     assert!(js.contains("queue_coalesce"));
     assert!(js.contains("queue_cancel_group"));
+    // M4 debug UI knobs: turn text/cancel, feedback catalog, voice/earcon
+    // options, fork/bootstrap/switch, TTS playback, context stats/log tail.
+    for needle in [
+        "turn_text",
+        "turn_cancel",
+        "session_fork",
+        "session_bootstrap",
+        "session_settings",
+        "feedback_list",
+        "feedback_set",
+        "earcon_list",
+        "context_stats",
+        "context_compact",
+        "log_tail",
+        "playback.audio",
+        "playback.started",
+        "earcon.play",
+        "response.final",
+    ] {
+        assert!(js.contains(needle) || html.contains(needle), "UI missing {needle}");
+    }
+    assert!(html.contains("Turn, Response &amp; Speech"));
+    assert!(html.contains("Feedback Catalog &amp; Earcons"));
+    assert!(html.contains("Context, Checkpoints &amp; Cache"));
     // Debug UI uses only public protocol routes.
     assert!(!js.contains("/admin"));
     assert!(!js.contains("/v1/internal"));
@@ -463,6 +487,13 @@ async fn ws_attach_capture_asr_revisions_select_abort_and_queue() {
         "hello world",
         json!({"service_ms": 10.0, "first_transcript_ms": 5.0}),
     );
+    // M4 auto-starts a turn when quick ASR completes; script an explicit
+    // model failure so this M3 test keeps observing the revision/queue paths
+    // without committing a turn into history.
+    fake.push_chat(FakeChatResponse::error(
+        503,
+        json!({"error": {"message": "temporary model unavailable", "code": "UNAVAILABLE", "type": "loom_request_error"}}),
+    ));
     let srv = start_gateway(&fake, GatewayOptions::default()).await;
     let mut ws = TestWs::connect(srv.addr).await;
     let view = setup_session(&mut ws, "alice", "s1").await;
@@ -574,9 +605,14 @@ async fn ws_attach_capture_asr_revisions_select_abort_and_queue() {
     assert_eq!(list["revisions"][0]["kind"], "quick_asr");
     assert_eq!(list["revisions"][0]["text"], "hello world");
     assert_eq!(list["selected_revision_id"], quick_revision_id);
+    // Auto-started turn fails explicitly on the scripted model error and
+    // cancels its active queue entry without touching history.
+    let turn_failed = ws.wait_event(|e| e.event_type == "turn.failed").await;
+    assert!(turn_failed.data["status"] == "failed");
     let snapshot = ws.command_ok(Command::Snapshot).await;
     assert_eq!(snapshot["recent_utterances"][0]["selected_text"], "hello world");
-    assert_eq!(snapshot["queue"][0]["state"], "queued");
+    assert_eq!(snapshot["queue"][0]["state"], "cancelled");
+    assert!(snapshot["active_turn"].is_null());
     assert_eq!(snapshot["bindings"][0]["surface_id"], "mic1");
 
     // Quality ASR creates a second immutable revision without changing selection.
@@ -691,10 +727,18 @@ async fn ws_attach_capture_asr_revisions_select_abort_and_queue() {
         .await;
     assert_eq!(revised4.data["context_dirty"], true);
 
-    // Queue commands: enqueue with groups, coalesce, cancel group, activate, cancel entry.
+    // Queue commands: enqueue with groups, coalesce, cancel group, cancel entry.
+    // Use a separate utterance without a selected transcript so the M4 turn
+    // loop does not immediately consume the queue entries.
+    {
+        let store = open_persona(&srv.paths, "alice").unwrap();
+        store
+            .create_utterance(NewUtterance::new("utt-queue", "s1"))
+            .unwrap();
+    }
     let e2 = ws
         .command_ok(Command::QueueEnqueue {
-            utterance_id: utterance_id.clone(),
+            utterance_id: "utt-queue".to_string(),
             kind: None,
             coalesce_group: Some("cg".to_string()),
             cancel_group: Some("cgc".to_string()),
@@ -703,7 +747,7 @@ async fn ws_attach_capture_asr_revisions_select_abort_and_queue() {
     let e2_id = e2["entry_id"].as_str().unwrap().to_string();
     let e3 = ws
         .command_ok(Command::QueueEnqueue {
-            utterance_id: utterance_id.clone(),
+            utterance_id: "utt-queue".to_string(),
             kind: None,
             coalesce_group: Some("cg".to_string()),
             cancel_group: None,
@@ -712,13 +756,22 @@ async fn ws_attach_capture_asr_revisions_select_abort_and_queue() {
     let e3_id = e3["entry_id"].as_str().unwrap().to_string();
     let e4 = ws
         .command_ok(Command::QueueEnqueue {
-            utterance_id: utterance_id.clone(),
+            utterance_id: "utt-queue".to_string(),
             kind: Some("utterance".to_string()),
             coalesce_group: None,
             cancel_group: Some("cgc".to_string()),
         })
         .await;
     let e4_id = e4["entry_id"].as_str().unwrap().to_string();
+    let e5 = ws
+        .command_ok(Command::QueueEnqueue {
+            utterance_id: "utt-queue".to_string(),
+            kind: Some("utterance".to_string()),
+            coalesce_group: None,
+            cancel_group: None,
+        })
+        .await;
+    let e5_id = e5["entry_id"].as_str().unwrap().to_string();
     let coalesced = ws
         .command_ok(Command::QueueCoalesce {
             coalesce_group: "cg".to_string(),
@@ -750,18 +803,16 @@ async fn ws_attach_capture_asr_revisions_select_abort_and_queue() {
     ws.wait_event(|e| e.event_type == "utterance.cancelled").await;
     let queue = ws.command_ok(Command::QueueList { session_id: None }).await;
     let entries = queue.as_array().unwrap();
-    assert_eq!(entries.len(), 4);
-    let first_id = entries[0]["entry_id"].as_str().unwrap().to_string();
-    assert_eq!(entries[0]["state"], "queued");
-    let active = ws
-        .command_ok(Command::QueueActivate { session_id: None })
+    assert_eq!(entries.len(), 5);
+    let snapshot = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snapshot["queue"][0]["state"], "cancelled");
+    let (code, _) = ws
+        .command_err(Command::QueueActivate { session_id: None })
         .await;
-    assert_eq!(active["entry_id"], first_id);
-    assert_eq!(active["state"], "active");
-    ws.wait_event(|e| e.event_type == "utterance.dequeued").await;
+    assert_eq!(code, "no_transcript");
     let cancelled_entry = ws
         .command_ok(Command::QueueCancelEntry {
-            entry_id: first_id.clone(),
+            entry_id: e5_id.clone(),
             reason: Some("user".to_string()),
         })
         .await;

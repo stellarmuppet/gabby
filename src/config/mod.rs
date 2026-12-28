@@ -23,7 +23,7 @@ pub use logging::{
 pub use settings::{
     ConfigError, ContextConfig, DEFAULT_CONTEXT_MAX_TOKENS, DEFAULT_HARD_RATIO,
     DEFAULT_LOOM_ENDPOINT, DEFAULT_SOFT_RATIO, GabbyConfig, LoadedConfig, LoomConfig, ModelAlias,
-    REQUIRED_ALIASES, ServerConfig,
+    REQUIRED_ALIASES, ServerConfig, TurnConfig,
 };
 
 pub const DEFAULT_HOME_DIR_NAME: &str = ".gabby";

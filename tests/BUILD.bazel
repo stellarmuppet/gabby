@@ -142,3 +142,25 @@ rust_test(
         "@crates//tokio-tungstenite",
     ],
 )
+
+rust_test(
+    name = "turn_state_test",
+    srcs = ["turn_state_test.rs"],
+    edition = "2021",
+    deps = ["//src:gabby"],
+)
+
+rust_test(
+    name = "turn_gateway_test",
+    srcs = ["turn_gateway_test.rs"],
+    edition = "2021",
+    deps = [
+        "//src:gabby",
+        "@crates//base64",
+        "@crates//futures-util",
+        "@crates//serde_json",
+        "@crates//tempfile",
+        "@crates//tokio",
+        "@crates//tokio-tungstenite",
+    ],
+)

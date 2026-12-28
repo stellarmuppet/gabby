@@ -88,3 +88,14 @@ Queued --Start(attempt)--> Running --Complete(attempt)--> Succeeded
    event kinds (valid, invalid, stale, cancelled/timeout/error) and assert both
    the harness report counts and specific edges/rejects.
 5. Add the machine to `docs/state-machines.md` transition summary.
+
+## Session/turn/context machine (M4)
+
+`core::turn::SessionMachine` (`tests/turn_state_test.rs`) covers
+`Idle → Preparing → Generating ↔ ToolPending/ToolRunning → Finalizing →
+ExtendingContext → Idle` with explicit `RebuildingContext` and `Failed` states,
+step cap (`TurnMachineEnv::max_tool_steps`), tool call batch remaining count,
+universal stale-turn-id rejection (`TurnReject::StaleTurnId`), and structured
+reject reasons; `tests/turn_state_test.rs` runs the exhaustive state × event
+harness and exact edge assertions. Session settings/feedback validation live in
+`core::feedback`.

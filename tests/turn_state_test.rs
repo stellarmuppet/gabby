@@ -1,0 +1,577 @@
+// Copyright 2026 stellarmuppet
+// SPDX-License-Identifier: Apache-2.0
+
+use gabby::control::{ControlSignal, VoiceDirective};
+use gabby::core::feedback::{
+    CueChannels, FeedbackThrottle, builtin_earcons, builtin_feedback_cues, cue_supports_channels,
+    find_cue, merge_catalog, validate_voice_directive,
+};
+use gabby::core::turn::{
+    OutcomeError, ResponseOutcome, SessionMachine, SessionState, TurnEvent,
+    TurnMachineEnv, TurnReject, validate_final_outcome,
+};
+use gabby::core::{EdgeKind, StateMachine, StepResult, exhaustive_check};
+
+fn states() -> Vec<SessionState> {
+    vec![
+        SessionState::Idle,
+        SessionState::Preparing { turn_id: "t1".into() },
+        SessionState::Generating { turn_id: "t1".into(), step: 0 },
+        SessionState::Generating { turn_id: "t1".into(), step: 3 },
+        SessionState::ToolPending { turn_id: "t1".into(), step: 0, remaining: 2 },
+        SessionState::ToolRunning {
+            turn_id: "t1".into(),
+            step: 0,
+            remaining: 2,
+            call_id: "c1".into(),
+        },
+        SessionState::Finalizing { turn_id: "t1".into() },
+        SessionState::ExtendingContext { turn_id: "t1".into(), context_rev: 3 },
+        SessionState::RebuildingContext {
+            reason: "cache miss".into(),
+            turn_id: Some("t1".into()),
+            context_rev: None,
+        },
+        SessionState::RebuildingContext {
+            reason: "cache miss".into(),
+            turn_id: Some("t1".into()),
+            context_rev: Some(3),
+        },
+        SessionState::Failed {
+            turn_id: Some("t1".into()),
+            reason: "boom".into(),
+        },
+    ]
+}
+
+fn events() -> Vec<TurnEvent> {
+    vec![
+        TurnEvent::StartTurn { turn_id: "t1".into(), entry_id: "e1".into() },
+        TurnEvent::StartTurn { turn_id: "t9".into(), entry_id: "e1".into() },
+        TurnEvent::StartTurn { turn_id: "".into(), entry_id: "e1".into() },
+        TurnEvent::Prepared { turn_id: "t1".into() },
+        TurnEvent::Prepared { turn_id: "t9".into() },
+        TurnEvent::ToolCalls { turn_id: "t1".into(), calls: 1 },
+        TurnEvent::ToolCalls { turn_id: "t1".into(), calls: 0 },
+        TurnEvent::ToolCalls { turn_id: "t9".into(), calls: 1 },
+        TurnEvent::BeginToolCall { turn_id: "t1".into(), call_id: "c1".into() },
+        TurnEvent::BeginToolCall { turn_id: "t1".into(), call_id: "".into() },
+        TurnEvent::BeginToolCall { turn_id: "t9".into(), call_id: "c1".into() },
+        TurnEvent::FinishToolCall { turn_id: "t1".into(), call_id: "c1".into() },
+        TurnEvent::FinishToolCall { turn_id: "t1".into(), call_id: "c2".into() },
+        TurnEvent::FinishToolCall { turn_id: "t9".into(), call_id: "c1".into() },
+        TurnEvent::FinalOutcome { turn_id: "t1".into() },
+        TurnEvent::FinalOutcome { turn_id: "t9".into() },
+        TurnEvent::ContextCommitted { turn_id: "t1".into(), context_rev: 3 },
+        TurnEvent::ContextCommitted { turn_id: "t1".into(), context_rev: 0 },
+        TurnEvent::ContextCommitted { turn_id: "t9".into(), context_rev: 3 },
+        TurnEvent::ContextExtended { turn_id: "t1".into() },
+        TurnEvent::ContextExtended { turn_id: "t9".into() },
+        TurnEvent::NeedRebuild { reason: "restart".into() },
+        TurnEvent::NeedRebuild { reason: "".into() },
+        TurnEvent::Rebuilt,
+        TurnEvent::Fail { turn_id: Some("t1".into()), reason: "boom".into() },
+        TurnEvent::Fail { turn_id: Some("t9".into()), reason: "boom".into() },
+        TurnEvent::Fail { turn_id: None, reason: "boom".into() },
+        TurnEvent::Recover,
+    ]
+}
+
+#[test]
+fn session_machine_exhaustive_edge_sweep() {
+    let env = TurnMachineEnv { max_tool_steps: 3 };
+    let states = states();
+    let events = events();
+    let machine = SessionMachine;
+    let report = exhaustive_check(&machine, &env, &states, &events);
+    assert_eq!(report.state_count, states.len());
+    assert_eq!(report.event_count, events.len());
+    assert_eq!(report.transitioned + report.rejected, states.len() * events.len());
+    assert_eq!(report.terminal_rejections, 0);
+
+    // Idle accepts only valid StartTurn.
+    let idle = 0usize;
+    let start_t1 = events
+        .iter()
+        .position(|e| matches!(e, TurnEvent::StartTurn { turn_id, .. } if turn_id == "t1"))
+        .unwrap();
+    assert_eq!(
+        report.edge(idle, start_t1),
+        EdgeKind::Transitioned { actions: 1 }
+    );
+    for event in &events {
+        let result = machine.step(&SessionState::Idle, event.clone(), &env);
+        let should_transition =
+            matches!(event, TurnEvent::StartTurn { turn_id, .. } if !turn_id.trim().is_empty());
+        assert_eq!(!result.is_rejected(), should_transition, "idle/{event:?}");
+    }
+
+    // Failed rejects everything except Recover.
+    let failed_state = states
+        .iter()
+        .find(|s| matches!(s, SessionState::Failed { .. }))
+        .unwrap();
+    for event in &events {
+        let result = machine.step(failed_state, event.clone(), &env);
+        match event {
+            TurnEvent::Recover => {
+                assert_eq!(result.transition().unwrap().next.clone(), SessionState::Idle);
+            }
+            _ => assert!(result.is_rejected(), "failed/{event:?} must reject"),
+        }
+    }
+
+    // RebuildingContext accepts only Rebuilt and valid Fail; all else rejects.
+    for state in states
+        .iter()
+        .filter(|s| matches!(s, SessionState::RebuildingContext { .. }))
+    {
+        for event in &events {
+            let result = machine.step(state, event.clone(), &env);
+            match event {
+                TurnEvent::Rebuilt => {
+                    assert_eq!(result.transition().unwrap().next.clone(), SessionState::Idle);
+                }
+                TurnEvent::Fail { turn_id, reason } => {
+                    if reason.trim().is_empty() {
+                        assert!(
+                            matches!(result.reject(), Some(TurnReject::InvalidArgument { .. })),
+                            "empty fail reason must reject"
+                        );
+                    } else if turn_id.as_deref() == Some("t9") {
+                        assert!(matches!(result.reject(), Some(TurnReject::StaleTurnId { .. })));
+                    } else {
+                        assert!(result.transition().is_some(), "fail allowed from rebuilding");
+                    }
+                }
+                _ => assert!(result.is_rejected(), "{state:?}/{event:?} must reject"),
+            }
+        }
+    }
+
+    // Every active state rejects a mismatched turn id with StaleTurnId and
+    // leaves the state unchanged.
+    let active_states = states
+        .iter()
+        .filter(|s| s.is_active_turn() && s.turn_id().is_some())
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(active_states.len(), 7);
+    for state in &active_states {
+        let stale_events = [
+            TurnEvent::Prepared { turn_id: "t9".into() },
+            TurnEvent::ToolCalls { turn_id: "t9".into(), calls: 1 },
+            TurnEvent::FinalOutcome { turn_id: "t9".into() },
+            TurnEvent::ContextCommitted { turn_id: "t9".into(), context_rev: 1 },
+            TurnEvent::ContextExtended { turn_id: "t9".into() },
+            TurnEvent::Fail { turn_id: Some("t9".into()), reason: "x".into() },
+        ];
+        for event in stale_events {
+            match machine.step(state, event.clone(), &env) {
+                StepResult::Rejected { state: returned, reject } => {
+                    assert_eq!(&returned, state);
+                    assert!(matches!(reject, TurnReject::StaleTurnId { .. }), "{reject:?}");
+                }
+                other => panic!("{state:?}/{event:?} expected stale reject, got {other:?}"),
+            }
+        }
+    }
+
+    // Exact key transitions.
+    let preparing = &states[1];
+    let prepared = machine.step(
+        preparing,
+        TurnEvent::Prepared { turn_id: "t1".into() },
+        &env,
+    );
+    assert_eq!(
+        prepared.transition().unwrap().next.clone(),
+        SessionState::Generating { turn_id: "t1".into(), step: 0 }
+    );
+
+    let generating = &states[2];
+    let tool_pending = machine
+        .step(
+            generating,
+            TurnEvent::ToolCalls { turn_id: "t1".into(), calls: 2 },
+            &env,
+        )
+        .transition()
+        .unwrap()
+        .next.clone();
+    assert_eq!(
+        tool_pending,
+        SessionState::ToolPending { turn_id: "t1".into(), step: 0, remaining: 2 }
+    );
+    // Step cap rejection at step 3 with cap 3.
+    let capped = machine.step(
+        &states[3],
+        TurnEvent::ToolCalls { turn_id: "t1".into(), calls: 1 },
+        &env,
+    );
+    assert!(matches!(
+        capped.reject(),
+        Some(TurnReject::StepCapExceeded { step: 3, max_tool_steps: 3 })
+    ));
+    // Zero calls invalid.
+    assert!(matches!(
+        machine
+            .step(generating, TurnEvent::ToolCalls { turn_id: "t1".into(), calls: 0 }, &env)
+            .reject(),
+        Some(TurnReject::InvalidArgument { .. })
+    ));
+
+    // Tool batch of two: begin/finish decrements remaining then returns to
+    // generating with an incremented step; mismatched call_id rejects.
+    let running = machine
+        .step(
+            &tool_pending,
+            TurnEvent::BeginToolCall { turn_id: "t1".into(), call_id: "c1".into() },
+            &env,
+        )
+        .transition()
+        .unwrap()
+        .next.clone();
+    assert_eq!(
+        running,
+        SessionState::ToolRunning {
+            turn_id: "t1".into(),
+            step: 0,
+            remaining: 2,
+            call_id: "c1".into(),
+        }
+    );
+    assert!(matches!(
+        machine
+            .step(
+                &running,
+                TurnEvent::FinishToolCall { turn_id: "t1".into(), call_id: "wrong".into() },
+                &env,
+            )
+            .reject(),
+        Some(TurnReject::ToolCallMismatch { .. })
+    ));
+    let pending2 = machine
+        .step(
+            &running,
+            TurnEvent::FinishToolCall { turn_id: "t1".into(), call_id: "c1".into() },
+            &env,
+        )
+        .transition()
+        .unwrap()
+        .next.clone();
+    assert_eq!(
+        pending2,
+        SessionState::ToolPending { turn_id: "t1".into(), step: 0, remaining: 1 }
+    );
+    let running2 = machine
+        .step(
+            &pending2,
+            TurnEvent::BeginToolCall { turn_id: "t1".into(), call_id: "c2".into() },
+            &env,
+        )
+        .transition()
+        .unwrap()
+        .next.clone();
+    let back = machine
+        .step(
+            &running2,
+            TurnEvent::FinishToolCall { turn_id: "t1".into(), call_id: "c2".into() },
+            &env,
+        )
+        .transition()
+        .unwrap()
+        .next.clone();
+    assert_eq!(
+        back,
+        SessionState::Generating { turn_id: "t1".into(), step: 1 }
+    );
+
+    // Finalizing -> ExtendingContext -> Idle lifecycle.
+    let finalizing = machine
+        .step(generating, TurnEvent::FinalOutcome { turn_id: "t1".into() }, &env)
+        .transition()
+        .unwrap()
+        .next.clone();
+    assert_eq!(finalizing, SessionState::Finalizing { turn_id: "t1".into() });
+    let committing = machine.step(
+        &finalizing,
+        TurnEvent::ContextCommitted { turn_id: "t1".into(), context_rev: 0 },
+        &env,
+    );
+    assert!(matches!(
+        committing.reject(),
+        Some(TurnReject::InvalidArgument { .. })
+    ));
+    let extending = machine
+        .step(
+            &finalizing,
+            TurnEvent::ContextCommitted { turn_id: "t1".into(), context_rev: 3 },
+            &env,
+        )
+        .transition()
+        .unwrap()
+        .next.clone();
+    assert_eq!(
+        extending,
+        SessionState::ExtendingContext { turn_id: "t1".into(), context_rev: 3 }
+    );
+    let idle_again = machine
+        .step(
+            &extending,
+            TurnEvent::ContextExtended { turn_id: "t1".into() },
+            &env,
+        )
+        .transition()
+        .unwrap()
+        .next.clone();
+    assert_eq!(idle_again, SessionState::Idle);
+
+    // NeedRebuild from every active phase preserves turn/context correlation.
+    for state in &active_states {
+        let next = machine
+            .step(state, TurnEvent::NeedRebuild { reason: "restart".into() }, &env)
+            .transition()
+            .unwrap()
+            .next.clone();
+        match next {
+            SessionState::RebuildingContext { reason, turn_id, context_rev } => {
+                assert_eq!(reason, "restart");
+                assert_eq!(turn_id.as_deref(), Some("t1"));
+                if matches!(state, SessionState::ExtendingContext { .. }) {
+                    assert_eq!(context_rev, Some(3));
+                } else {
+                    assert_eq!(context_rev, None);
+                }
+            }
+            other => panic!("expected RebuildingContext, got {other:?}"),
+        }
+    }
+
+    // Implemented via harness ensures total transitions/rejections; also make
+    // sure an Idle state never reports a non-reject for non-StartTurn events.
+    assert!(report.rejected > 0 && report.transitioned > 0);
+}
+
+#[test]
+fn outcome_validation_accepts_valid_controls_and_fails_closed() {
+    let catalog = merge_catalog(vec![]);
+    let earcons = builtin_earcons();
+
+    // Plain speak.
+    let outcome = validate_final_outcome("  Hello world  ", &[], &catalog, &earcons).unwrap();
+    assert_eq!(
+        outcome,
+        ResponseOutcome::speak("Hello world", false)
+    );
+
+    // Speak with controls.
+    let signals = vec![
+        ControlSignal::Voice(VoiceDirective {
+            id: Some("v2".into()),
+            instructions: Some("warm".into()),
+            speed: Some(1.1),
+            seed: Some(7),
+        }),
+        ControlSignal::Feedback { id: "thinking".into(), channels: Some(gabby::control::FeedbackChannelSelection::Displayed) },
+        ControlSignal::Earcon { id: "ack".into() },
+        ControlSignal::CloseAudio,
+    ];
+    let outcome = validate_final_outcome("Hi", &signals, &catalog, &earcons).unwrap();
+    assert_eq!(outcome.speech_text(), Some("Hi"));
+    assert!(outcome.close_audio);
+    assert_eq!(outcome.voice.as_ref().unwrap().id.as_deref(), Some("v2"));
+    assert_eq!(outcome.earcons, vec!["ack".to_string()]);
+    assert_eq!(outcome.feedback.len(), 1);
+    assert_eq!(outcome.feedback[0].cue_id, "thinking");
+    assert_eq!(outcome.feedback[0].channels, CueChannels::Displayed);
+    assert_eq!(
+        outcome.feedback[0].display_text.as_deref(),
+        Some("Still thinking")
+    );
+
+    // Silence alone and with non-text controls.
+    let outcome =
+        validate_final_outcome("  \n", &[ControlSignal::SilentResponse], &catalog, &earcons).unwrap();
+    assert!(outcome.is_silence());
+    assert!(!outcome.close_audio);
+    let outcome = validate_final_outcome(
+        "",
+        &[
+            ControlSignal::SilentResponse,
+            ControlSignal::CloseAudio,
+            ControlSignal::Earcon { id: "done".into() },
+            ControlSignal::Feedback { id: "one-moment".into(), channels: None },
+        ],
+        &catalog,
+        &earcons,
+    )
+    .unwrap();
+    assert!(outcome.is_silence());
+    assert!(outcome.close_audio);
+    assert_eq!(outcome.feedback[0].channels, CueChannels::Both);
+
+    // Fail-closed cases.
+    assert_eq!(
+        validate_final_outcome("text", &[ControlSignal::SilentResponse], &catalog, &earcons),
+        Err(OutcomeError::SilentWithText)
+    );
+    assert_eq!(
+        validate_final_outcome("  ", &[], &catalog, &earcons),
+        Err(OutcomeError::EmptyResponse)
+    );
+    assert_eq!(
+        validate_final_outcome("", &[ControlSignal::ContextAck], &catalog, &earcons),
+        Err(OutcomeError::UnexpectedContextAck)
+    );
+    assert_eq!(
+        validate_final_outcome(
+            "x",
+            &[ControlSignal::Feedback { id: "nope".into(), channels: None }],
+            &catalog,
+            &earcons
+        ),
+        Err(OutcomeError::UnknownFeedbackCue { cue_id: "nope".into() })
+    );
+    assert_eq!(
+        validate_final_outcome(
+            "x",
+            &[ControlSignal::Earcon { id: "nope".into() }],
+            &catalog,
+            &earcons
+        ),
+        Err(OutcomeError::UnknownEarcon { id: "nope".into() })
+    );
+    // A displayed-only cue requested as spoken fails closed.
+    let partial = merge_catalog(vec![gabby::core::FeedbackCueDef {
+        cue_id: "display-only".into(),
+        spoken_text: None,
+        display_text: Some("Just text".into()),
+        channels: CueChannels::Displayed,
+        earcon_id: None,
+        voice: None,
+        builtin: false,
+    }]);
+    assert!(matches!(
+        validate_final_outcome(
+            "x",
+            &[ControlSignal::Feedback {
+                id: "display-only".into(),
+                channels: Some(gabby::control::FeedbackChannelSelection::Spoken),
+            }],
+            &partial,
+            &earcons
+        ),
+        Err(OutcomeError::UnsupportedFeedbackChannel { .. })
+    ));
+    // Multiple voice directives rejected; duplicate silence rejected.
+    let voice = ControlSignal::Voice(VoiceDirective {
+        id: Some("v".into()),
+        instructions: None,
+        speed: None,
+        seed: None,
+    });
+    assert_eq!(
+        validate_final_outcome("x", &[voice.clone(), voice], &catalog, &earcons),
+        Err(OutcomeError::MultipleVoiceDirectives)
+    );
+    assert!(matches!(
+        validate_final_outcome(
+            "",
+            &[ControlSignal::SilentResponse, ControlSignal::SilentResponse],
+            &catalog,
+            &earcons
+        ),
+        Err(OutcomeError::InvalidFeedback(_))
+    ));
+}
+
+#[test]
+fn feedback_catalog_and_throttle_are_pure_and_rate_limited() {
+    let builtins = builtin_feedback_cues();
+    assert!(find_cue(&builtins, "thinking").is_some());
+    assert!(find_cue(&builtins, "checking-heard").is_some());
+    assert!(find_cue(&builtins, "working").is_some());
+    assert!(find_cue(&builtins, "one-moment").is_some());
+    assert!(find_cue(&builtins, "missing").is_none());
+
+    let merged = merge_catalog(vec![
+        gabby::core::FeedbackCueDef {
+            cue_id: "thinking".into(),
+            spoken_text: Some("Custom thinking".into()),
+            display_text: Some("Custom thinking".into()),
+            channels: CueChannels::Both,
+            earcon_id: None,
+            voice: None,
+            builtin: false,
+        },
+        gabby::core::FeedbackCueDef {
+            cue_id: "custom".into(),
+            spoken_text: Some("Custom".into()),
+            display_text: None,
+            channels: CueChannels::Spoken,
+            earcon_id: None,
+            voice: None,
+            builtin: false,
+        },
+    ]);
+    assert_eq!(
+        find_cue(&merged, "thinking").unwrap().spoken_text.as_deref(),
+        Some("Custom thinking")
+    );
+    assert_eq!(find_cue(&merged, "custom").unwrap().channels, CueChannels::Spoken);
+    let thinking = find_cue(&builtins, "thinking").unwrap().clone();
+    assert!(cue_supports_channels(&thinking, CueChannels::Both));
+    assert!(cue_supports_channels(&thinking, CueChannels::Spoken));
+    let spoken_only = find_cue(&merged, "custom").unwrap().clone();
+    assert!(cue_supports_channels(&spoken_only, CueChannels::Spoken));
+    assert!(!cue_supports_channels(&spoken_only, CueChannels::Both));
+    assert!(!cue_supports_channels(&spoken_only, CueChannels::Displayed));
+
+    let earcon_only = gabby::core::FeedbackCueDef {
+        cue_id: "ping".into(),
+        spoken_text: None,
+        display_text: None,
+        channels: CueChannels::Both,
+        earcon_id: Some("ack".into()),
+        voice: None,
+        builtin: false,
+    };
+    assert!(cue_supports_channels(&earcon_only, CueChannels::Both));
+    assert!(builtin_earcons().iter().any(|e| e.id == "ack"));
+
+    let mut throttle = FeedbackThrottle::new(100);
+    assert!(throttle.allow(0));
+    assert!(!throttle.allow(99));
+    assert!(throttle.allow(100));
+    assert!(!throttle.allow(150));
+    assert!(throttle.allow(250));
+    throttle.reset();
+    assert!(throttle.allow(251));
+    let zero = FeedbackThrottle::new(0);
+    let mut zero = zero;
+    assert!(zero.allow(5));
+    assert!(zero.allow(5));
+
+    assert!(validate_voice_directive(&VoiceDirective {
+        id: Some("v".into()),
+        instructions: Some("calm".into()),
+        speed: Some(1.0),
+        seed: Some(1),
+    })
+    .is_ok());
+    assert!(validate_voice_directive(&VoiceDirective {
+        id: None,
+        instructions: None,
+        speed: Some(9.0),
+        seed: None,
+    })
+    .is_err());
+    assert!(validate_voice_directive(&VoiceDirective {
+        id: None,
+        instructions: None,
+        speed: None,
+        seed: None,
+    })
+    .is_err());
+}

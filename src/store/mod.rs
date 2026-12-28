@@ -38,7 +38,7 @@ pub use sessions::{
     ContextBlobRecord, ContextRevision, ContextRevisionKind, CreateSessionRequest,
     ForkCheckpointRequest, ForkSessionRequest, NullCheckpointHook, RebuildCheckpointRequest,
     SeedKind, SessionCheckpointHook, SessionKind, SessionRecord, SessionStatus,
-    SurfaceRecord,
+    SurfaceRecord, read_session_text_file,
 };
 pub use utterances::{
     ArtifactRecord, NewTranscriptRevision, NewUtterance, SelectRevisionResult, StoredAudio,

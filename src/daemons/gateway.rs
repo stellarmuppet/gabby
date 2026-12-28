@@ -9,7 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -20,11 +20,13 @@ use uuid::Uuid;
 use crate::config::home::{ensure_private_dir, PRIVATE_FILE_MODE};
 use crate::config::{GabbyPaths, JsonlLogger, LogLevel, LogRecord, now_rfc3339};
 use crate::core::{
-    CaptureAction, CaptureEvent, CaptureMachine, CaptureState, JobEvent, JobId, JobMachine,
-    JobState, SurfaceBindingMachine, SurfaceEvent, SurfaceState, StateMachine, StepResult,
+    CaptureAction, CaptureEvent, CaptureMachine, CaptureState, FeedbackThrottle, JobEvent, JobId,
+    JobMachine, JobState, SessionState, SurfaceBindingMachine, SurfaceEvent, SurfaceState,
+    StateMachine, StepResult,
 };
 use crate::daemons::wav::{encode_wav_pcm16, parse_wav_pcm16};
-use crate::loom::{AudioFile, CancelToken, LoomBackend, TranscribeRequest};
+use crate::daemons::speech::SpeechActor;
+use crate::loom::{AudioFile, CancelToken, LoomBackend, SessionCacheManager, TranscribeRequest};
 use crate::protocol::records::SessionEvent;
 use crate::protocol::view::{CaptureView, SessionView, UtteranceView};
 use crate::protocol::wire::{
@@ -47,6 +49,14 @@ pub struct GatewayOptions {
     pub recent_utterances: usize,
     pub last_events: usize,
     pub broadcast_capacity: usize,
+    /// Turn/TTS options (model timeout, extension timeout, tool timeout,
+    /// automatic feedback delay/rate limit, tool step cap).
+    pub turn_timeout: Duration,
+    pub extension_timeout: Duration,
+    pub tool_timeout: Duration,
+    pub auto_feedback_delay: Duration,
+    pub feedback_rate_limit: Duration,
+    pub tool_step_cap: u32,
 }
 
 impl Default for GatewayOptions {
@@ -59,7 +69,27 @@ impl Default for GatewayOptions {
             recent_utterances: 20,
             last_events: 20,
             broadcast_capacity: 2048,
+            turn_timeout: Duration::from_millis(crate::config::settings::TurnConfig::default().model_timeout_ms),
+            extension_timeout: Duration::from_millis(crate::config::settings::TurnConfig::default().extension_timeout_ms),
+            tool_timeout: Duration::from_millis(crate::config::settings::TurnConfig::default().tool_timeout_ms),
+            auto_feedback_delay: Duration::from_millis(crate::config::settings::TurnConfig::default().auto_feedback_delay_ms),
+            feedback_rate_limit: Duration::from_millis(crate::config::settings::TurnConfig::default().feedback_rate_limit_ms),
+            tool_step_cap: crate::config::settings::TurnConfig::default().tool_step_cap,
         }
+    }
+}
+
+impl GatewayOptions {
+    /// Build options from the `[turn]` configuration section.
+    pub fn from_config(config: &crate::config::GabbyConfig) -> Self {
+        let mut options = Self::default();
+        options.turn_timeout = Duration::from_millis(config.turn.model_timeout_ms);
+        options.extension_timeout = Duration::from_millis(config.turn.extension_timeout_ms);
+        options.tool_timeout = Duration::from_millis(config.turn.tool_timeout_ms);
+        options.auto_feedback_delay = Duration::from_millis(config.turn.auto_feedback_delay_ms);
+        options.feedback_rate_limit = Duration::from_millis(config.turn.feedback_rate_limit_ms);
+        options.tool_step_cap = config.turn.tool_step_cap;
+        options
     }
 }
 
@@ -79,6 +109,10 @@ pub enum GatewayError {
 pub struct GatewayEvent {
     pub persona_id: String,
     pub event: SessionEvent,
+    /// Live-only ephemeral events (TTS/playback PCM chunks) are broadcast to
+    /// attached agents but never persisted in the session event log; their
+    /// `rev` is 0 and they do not advance subscribers' replay cursors.
+    pub live_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -136,7 +170,7 @@ struct CaptureRuntime {
     started_at: String,
 }
 
-struct AsrJobRuntime {
+pub(crate) struct AsrJobRuntime {
     job_id: String,
     persona_id: String,
     session_id: String,
@@ -145,12 +179,13 @@ struct AsrJobRuntime {
     kind: AsrJobKind,
     state: JobState,
     cancel: CancelToken,
+    status_tx: tokio::sync::watch::Sender<bool>,
     revision_id: Option<String>,
     created_at: String,
 }
 
 impl AsrJobRuntime {
-    fn view(&self) -> AsrJobView {
+    pub(crate) fn view(&self) -> AsrJobView {
         let (status, error) = match &self.state {
             JobState::Queued { .. } => (AsrJobStatus::Queued, None),
             JobState::Running { .. } => (AsrJobStatus::Running, None),
@@ -173,13 +208,47 @@ impl AsrJobRuntime {
     }
 }
 
-struct GatewayInner {
-    stores: HashMap<String, Arc<PersonaStore>>,
-    captures: HashMap<String, CaptureRuntime>,
-    surface_capture: HashMap<(String, String), String>,
-    surface_states: HashMap<(String, String), SurfaceState>,
-    asr_jobs: HashMap<String, AsrJobRuntime>,
-    last_published: HashMap<(String, String), u64>,
+pub(crate) struct ActiveTurnRuntime {
+    pub turn_id: String,
+    pub utterance_id: String,
+    pub entry_id: String,
+    pub phase: String,
+    pub step: u32,
+    pub started_at: String,
+    pub tool: Option<String>,
+    pub cancel: CancelToken,
+}
+
+pub(crate) struct SessionRuntime {
+    pub state: SessionState,
+    pub active_turn: Option<ActiveTurnRuntime>,
+    pub pending_switch: Option<String>,
+    pub feedback_throttle: FeedbackThrottle,
+    pub started: Instant,
+    pub last_usage: Option<crate::loom::TokenUsage>,
+}
+
+impl SessionRuntime {
+    pub(crate) fn new(feedback_rate_limit_ms: u64) -> Self {
+        Self {
+            state: SessionState::Idle,
+            active_turn: None,
+            pending_switch: None,
+            feedback_throttle: FeedbackThrottle::new(feedback_rate_limit_ms),
+            started: Instant::now(),
+            last_usage: None,
+        }
+    }
+}
+
+pub(crate) struct GatewayInner {
+    pub(crate) stores: HashMap<String, Arc<PersonaStore>>,
+    pub(crate) captures: HashMap<String, CaptureRuntime>,
+    pub(crate) surface_capture: HashMap<(String, String), String>,
+    pub(crate) surface_states: HashMap<(String, String), SurfaceState>,
+    pub(crate) asr_jobs: HashMap<String, AsrJobRuntime>,
+    pub(crate) last_published: HashMap<(String, String), u64>,
+    pub(crate) sessions: HashMap<(String, String), SessionRuntime>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -189,20 +258,22 @@ struct CmdContext {
 }
 
 pub struct Gateway {
-    paths: GabbyPaths,
-    config: crate::config::GabbyConfig,
-    backend: Arc<dyn LoomBackend>,
-    logger: Option<Arc<JsonlLogger>>,
-    options: GatewayOptions,
-    events_tx: broadcast::Sender<GatewayEvent>,
-    inner: Mutex<GatewayInner>,
+    pub(crate) paths: GabbyPaths,
+    pub(crate) config: crate::config::GabbyConfig,
+    pub(crate) backend: Arc<dyn LoomBackend>,
+    pub(crate) logger: Option<Arc<JsonlLogger>>,
+    pub(crate) options: GatewayOptions,
+    pub(crate) events_tx: broadcast::Sender<GatewayEvent>,
+    pub(crate) cache: SessionCacheManager,
+    pub(crate) speech: Arc<SpeechActor>,
+    pub(crate) inner: Mutex<GatewayInner>,
 }
 
-fn proto_err(code: &str, message: impl Into<String>) -> ProtocolError {
+pub(crate) fn proto_err(code: &str, message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(code, message)
 }
 
-fn store_proto_err(err: StoreError) -> ProtocolError {
+pub(crate) fn store_proto_err(err: StoreError) -> ProtocolError {
     let message = err.to_string();
     let code = match &err {
         StoreError::NotFound(_) => "not_found",
@@ -231,6 +302,13 @@ impl Gateway {
             .ensure_layout()
             .map_err(|e| GatewayError::Config(e.to_string()))?;
         let (events_tx, _) = broadcast::channel(options.broadcast_capacity);
+        let cache = SessionCacheManager::new(Arc::clone(&backend), "chat");
+        let speech = SpeechActor::new(
+            Arc::clone(&backend),
+            config.clone(),
+            events_tx.clone(),
+            logger.clone(),
+        );
         Ok(Arc::new(Self {
             paths,
             config,
@@ -238,6 +316,8 @@ impl Gateway {
             logger,
             options,
             events_tx,
+            cache,
+            speech,
             inner: Mutex::new(GatewayInner {
                 stores: HashMap::new(),
                 captures: HashMap::new(),
@@ -245,6 +325,7 @@ impl Gateway {
                 surface_states: HashMap::new(),
                 asr_jobs: HashMap::new(),
                 last_published: HashMap::new(),
+                sessions: HashMap::new(),
             }),
         }))
     }
@@ -265,13 +346,13 @@ impl Gateway {
         self.events_tx.subscribe()
     }
 
-    fn lock_inner(&self) -> Result<MutexGuard<'_, GatewayInner>, ProtocolError> {
+    pub(crate) fn lock_inner(&self) -> Result<MutexGuard<'_, GatewayInner>, ProtocolError> {
         self.inner
             .lock()
             .map_err(|_| proto_err("internal", "gateway state mutex poisoned"))
     }
 
-    fn log(
+    pub(crate) fn log(
         &self,
         level: LogLevel,
         component: &str,
@@ -296,7 +377,7 @@ impl Gateway {
         let _ = logger.log(&record);
     }
 
-    fn open_store_locked(
+    pub(crate) fn open_store_locked(
         &self,
         inner: &mut GatewayInner,
         persona_id: &str,
@@ -310,7 +391,7 @@ impl Gateway {
         Ok(store)
     }
 
-    fn publish_locked(
+    pub(crate) fn publish_locked(
         &self,
         inner: &mut GatewayInner,
         persona_id: &str,
@@ -336,13 +417,14 @@ impl Gateway {
                 let _ = self.events_tx.send(GatewayEvent {
                     persona_id: persona_id.to_string(),
                     event,
+                    live_only: false,
                 });
             }
         }
         Ok(())
     }
 
-    fn surface_state_locked(
+    pub(crate) fn surface_state_locked(
         &self,
         inner: &mut GatewayInner,
         store: &PersonaStore,
@@ -367,7 +449,7 @@ impl Gateway {
 
     /// Persist binding via the pure SurfaceBindingMachine. `command_id`
     /// identifies switch attempts for stale-command rejection.
-    fn bind_surface_locked(
+    pub(crate) fn bind_surface_locked(
         &self,
         inner: &mut GatewayInner,
         persona_id: &str,
@@ -537,6 +619,20 @@ impl Gateway {
             });
         let last_events_start = events.len().saturating_sub(self.options.last_events);
         let last_events = events[last_events_start..].to_vec();
+        let runtime = inner.sessions.get(&(persona_id.to_string(), session_id.to_string()));
+        let active_turn = runtime.and_then(|rt| rt.active_turn.as_ref()).map(|t| {
+            json!({
+                "turn_id": t.turn_id,
+                "utterance_id": t.utterance_id,
+                "entry_id": t.entry_id,
+                "phase": t.phase,
+                "step": t.step,
+                "started_at": t.started_at,
+                "tool": t.tool,
+                "session_state": runtime.map(|r| r.state.phase()),
+            })
+        });
+        let pending_switch = runtime.and_then(|rt| rt.pending_switch.clone());
         Ok(SessionView {
             persona_id: persona_id.to_string(),
             session_id: session_id.to_string(),
@@ -547,7 +643,7 @@ impl Gateway {
             schema_version: SCHEMA_VERSION,
             rev,
             context_rev: session.context_rev,
-            active_turn: None,
+            active_turn,
             active_capture,
             compaction: None,
             queue,
@@ -556,7 +652,14 @@ impl Gateway {
             last_events,
             loom_checkpoint: session.loom_checkpoint,
             last_context_tokens: session.last_context_tokens,
+            pending_switch,
+            metadata: session.metadata,
         })
+    }
+
+    pub(crate) fn open_persona_store(&self, persona_id: &str) -> Result<Arc<PersonaStore>, ProtocolError> {
+        let mut inner = self.lock_inner()?;
+        self.open_store_locked(&mut inner, persona_id)
     }
 
     fn find_persona_for_session(&self, session_id: &str) -> Result<String, ProtocolError> {
@@ -993,6 +1096,17 @@ impl Gateway {
                 let mut publish_sessions = vec![session_id.clone()];
                 if let Some(att) = attachment.as_ref() {
                     if att.session_id != session_id {
+                        if let Some(rt) = inner
+                            .sessions
+                            .get(&(att.persona_id.clone(), att.session_id.clone()))
+                        {
+                            if rt.active_turn.is_some() || !rt.state.is_idle() {
+                                return Err(proto_err(
+                                    "turn_active",
+                                    "current session has an active turn; cancel it or wait before switching",
+                                ));
+                            }
+                        }
                         publish_sessions.push(att.session_id.clone());
                     }
                 }
@@ -1198,6 +1312,191 @@ impl Gateway {
             Command::AsrCancel { job_id, reason } => {
                 self.asr_cancel(&ctx, &job_id, reason.as_deref().unwrap_or("user"))
             }
+            Command::TurnText {
+                text,
+                surface_id,
+                coalesce_group,
+                cancel_group,
+            } => {
+                let (persona, session) = self.ctx_session(&ctx)?;
+                self.submit_turn_text(
+                    &persona,
+                    &session,
+                    &text,
+                    surface_id.as_deref(),
+                    coalesce_group,
+                    cancel_group,
+                )
+            }
+            Command::TurnCancel { reason } => {
+                let (persona, session) = self.ctx_session(&ctx)?;
+                self.request_turn_cancel(
+                    &persona,
+                    &session,
+                    reason.as_deref().unwrap_or("user"),
+                )
+            }
+            Command::FeedbackList => {
+                let persona = ctx
+                    .persona_id
+                    .clone()
+                    .ok_or_else(|| proto_err("not_attached", "feedback_list requires persona context"))?;
+                let store = self.open_persona_store(&persona)?;
+                let catalog = crate::daemons::session::load_feedback_catalog(&store)
+                    .map_err(|e| proto_err("store_error", e))?;
+                serde_json::to_value(catalog)
+                    .map_err(|e| proto_err("internal", format!("serialize: {e}")))
+            }
+            Command::FeedbackSet {
+                cue_id,
+                spoken_text,
+                display_text,
+                channels,
+                earcon_id,
+                voice,
+            } => {
+                let persona = ctx
+                    .persona_id
+                    .clone()
+                    .ok_or_else(|| proto_err("not_attached", "feedback_set requires persona context"))?;
+                let input = crate::daemons::session::feedback_cue_to_input(
+                    cue_id,
+                    spoken_text,
+                    display_text,
+                    channels.as_deref(),
+                    earcon_id,
+                    voice,
+                )
+                .map_err(|e| proto_err("invalid_request", e))?;
+                let store = self.open_persona_store(&persona)?;
+                let cue = store.set_feedback_cue(input).map_err(store_proto_err)?;
+                self.log(
+                    LogLevel::Info,
+                    "gateway",
+                    "feedback.updated",
+                    Some(&persona),
+                    None,
+                    vec![("cue_id", json!(cue.cue_id))],
+                );
+                serde_json::to_value(cue)
+                    .map_err(|e| proto_err("internal", format!("serialize: {e}")))
+            }
+            Command::FeedbackDelete { cue_id } => {
+                let persona = ctx
+                    .persona_id
+                    .clone()
+                    .ok_or_else(|| proto_err("not_attached", "feedback_delete requires persona context"))?;
+                let store = self.open_persona_store(&persona)?;
+                let deleted = store.delete_feedback_cue(&cue_id).map_err(store_proto_err)?;
+                Ok(json!({"cue_id": cue_id, "deleted": deleted}))
+            }
+            Command::EarconList => {
+                let earcons = crate::core::builtin_earcons();
+                serde_json::to_value(earcons)
+                    .map_err(|e| proto_err("internal", format!("serialize: {e}")))
+            }
+            Command::SessionSettings { voice, turn_signal } => {
+                let (persona, session) = self.ctx_session(&ctx)?;
+                if let Some(value) = &voice {
+                    if !value.is_null() {
+                        let directive: crate::control::VoiceDirective =
+                            serde_json::from_value(value.clone())
+                                .map_err(|e| proto_err("invalid_request", format!("invalid voice: {e}")))?;
+                        crate::core::validate_voice_directive(&directive)
+                            .map_err(|e| proto_err("invalid_request", e))?;
+                    }
+                }
+                if let Some(value) = &turn_signal {
+                    if !value.is_null() {
+                        let _signal: crate::loom::TurnSignal =
+                            serde_json::from_value(value.clone())
+                                .map_err(|e| proto_err("invalid_request", format!("invalid turn_signal: {e}")))?;
+                    }
+                }
+                let mut inner = self.lock_inner()?;
+                let store = self.open_store_locked(&mut inner, &persona)?;
+                let record = store.get_session(&session).map_err(store_proto_err)?;
+                let mut metadata = record.metadata.clone();
+                if let Some(value) = voice {
+                    if value.is_null() {
+                        metadata.remove("voice");
+                    } else {
+                        metadata.insert("voice".to_string(), value);
+                    }
+                }
+                if let Some(value) = turn_signal {
+                    if value.is_null() {
+                        metadata.remove("turn_signal");
+                    } else {
+                        metadata.insert("turn_signal".to_string(), value);
+                    }
+                }
+                store
+                    .update_session_metadata(&session, &metadata)
+                    .map_err(store_proto_err)?;
+                self.publish_locked(&mut inner, &persona, &session)?;
+                let view = self.build_session_view_locked(&inner, &persona, &store, &session)?;
+                drop(inner);
+                serde_json::to_value(view)
+                    .map_err(|e| proto_err("internal", format!("serialize: {e}")))
+            }
+            Command::LogTail { limit } => {
+                let limit = limit.unwrap_or(50).min(500);
+                let path = self.paths.daemon_log();
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+                let start = lines.len().saturating_sub(limit);
+                let records: Vec<Value> = lines[start..]
+                    .iter()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap_or_else(|_| json!({"raw": line})))
+                    .collect();
+                Ok(json!({"path": path.display().to_string(), "records": records}))
+            }
+            Command::ContextStats => {
+                let (persona, session) = self.ctx_session(&ctx)?;
+                let inner = self.lock_inner()?;
+                let store = match inner.stores.get(&persona) {
+                    Some(s) => Arc::clone(s),
+                    None => Arc::new(open_persona(&self.paths, &persona).map_err(store_proto_err)?),
+                };
+                let record = store.get_session(&session).map_err(store_proto_err)?;
+                let revisions = store.list_context_revisions(&session).map_err(store_proto_err)?;
+                let cache_state = self.cache.state(&session);
+                let runtime = inner.sessions.get(&(persona.clone(), session.clone()));
+                let state_phase = runtime.map(|r| r.state.phase()).unwrap_or("idle");
+                let last_usage = runtime.and_then(|r| r.last_usage.clone());
+                let pending_switch = runtime.and_then(|r| r.pending_switch.clone());
+                serde_json::to_value(json!({
+                    "persona_id": persona,
+                    "session_id": session,
+                    "context_rev": record.context_rev,
+                    "loom_checkpoint": record.loom_checkpoint,
+                    "last_context_tokens": record.last_context_tokens,
+                    "state_phase": state_phase,
+                    "pending_switch": pending_switch,
+                    "last_usage": last_usage,
+                    "cache": cache_state.map(|s| json!({
+                        "session_id": s.session_id,
+                        "session_key": s.session_key,
+                        "context_rev": s.context_rev,
+                        "last_good_checkpoint": s.last_good_checkpoint,
+                        "last_good_position": s.last_good_position,
+                        "status": match s.status {
+                            crate::loom::CacheStatus::Ready => json!("ready"),
+                            crate::loom::CacheStatus::RebuildingContext { reason } => json!({"rebuilding_context": {"reason": reason}}),
+                        },
+                    })),
+                    "context_revisions": revisions,
+                    "thresholds": {
+                        "max_tokens": self.config.context.max_tokens,
+                        "soft_ratio": self.config.context.soft_ratio,
+                        "hard_ratio": self.config.context.hard_ratio,
+                        "soft_threshold_tokens": self.config.context.soft_threshold_tokens(),
+                        "hard_threshold_tokens": self.config.context.hard_threshold_tokens(),
+                    },
+                }))
+                .map_err(|e| proto_err("internal", format!("serialize: {e}")))
+            }
         }
     }
 
@@ -1227,7 +1526,7 @@ impl Gateway {
         Ok((persona, session.to_string()))
     }
 
-    fn require_surface_bound(
+    pub(crate) fn require_surface_bound(
         store: &PersonaStore,
         surface_id: &str,
         session_id: &str,
@@ -1940,6 +2239,7 @@ impl Gateway {
                 job_id: JobId::new(job_id.clone()),
             },
             cancel: CancelToken::new(),
+            status_tx: tokio::sync::watch::channel(false).0,
             revision_id: None,
             created_at,
         };
@@ -2217,7 +2517,117 @@ impl Gateway {
                 );
             }
         }
+        if let Some(job) = inner.asr_jobs.get(job_id) {
+            let _ = job.status_tx.send(true);
+        }
         let _ = self.publish_locked(&mut inner, &persona_id, &session_id);
+        drop(inner);
+        self.advance_session(&persona_id, &session_id);
+    }
+
+    pub(crate) fn start_quality_asr_tool_job(
+        self: &Arc<Self>,
+        persona_id: &str,
+        session_id: &str,
+        utterance_id: &str,
+        language: Option<String>,
+    ) -> Result<(String, tokio::sync::watch::Receiver<bool>), ProtocolError> {
+        let mut inner = self.lock_inner()?;
+        let store = self.open_store_locked(&mut inner, persona_id)?;
+        let utterance = store.get_utterance(utterance_id).map_err(store_proto_err)?;
+        if utterance.session_id != session_id {
+            return Err(proto_err("not_found", "utterance does not belong to session"));
+        }
+        let audio_path = utterance
+            .audio_path
+            .as_deref()
+            .ok_or_else(|| proto_err("no_audio", "utterance has no stored audio"))?;
+        let bytes = fs::read(store.resolve_path(audio_path))
+            .map_err(|e| proto_err("no_audio", format!("cannot read audio: {e}")))?;
+        let (media_type, filename) = if audio_path.ends_with(".wav") {
+            ("audio/wav", format!("{utterance_id}.wav"))
+        } else {
+            ("application/octet-stream", format!("{utterance_id}.bin"))
+        };
+        let job_id = self.spawn_asr_job_locked(
+            &mut inner,
+            persona_id,
+            session_id,
+            utterance_id,
+            "quality-asr",
+            AsrJobKind::Quality,
+            language,
+            &bytes,
+            media_type,
+            &filename,
+        )?;
+        let rx = inner
+            .asr_jobs
+            .get(&job_id)
+            .map(|j| j.status_tx.subscribe())
+            .ok_or_else(|| proto_err("internal", "ASR job disappeared"))?;
+        self.publish_locked(&mut inner, persona_id, session_id)?;
+        Ok((job_id, rx))
+    }
+
+    pub(crate) fn cancel_asr_job_internal(
+        &self,
+        job_id: &str,
+        reason: &str,
+    ) -> Result<AsrJobView, ProtocolError> {
+        let mut inner = self.lock_inner()?;
+        let job = inner
+            .asr_jobs
+            .get(job_id)
+            .ok_or_else(|| proto_err("not_found", format!("ASR job {job_id} not found")))?;
+        let persona_id = job.persona_id.clone();
+        let session_id = job.session_id.clone();
+        let utterance_id = job.utterance_id.clone();
+        let kind = job.kind;
+        let current_state = job.state.clone();
+        let cancel = job.cancel.clone();
+        let next = match advance_job_return(
+            &current_state,
+            JobEvent::Cancel {
+                job_id: JobId::new(job_id.to_string()),
+                reason: reason.to_string(),
+            },
+        ) {
+            Ok(next) => next,
+            Err(reject) => {
+                return Err(proto_err(
+                    "invalid_state",
+                    format!("cannot cancel ASR job: {reject:?}"),
+                ));
+            }
+        };
+        if let Some(job) = inner.asr_jobs.get_mut(job_id) {
+            job.state = next;
+            let _ = job.status_tx.send(true);
+        }
+        cancel.cancel();
+        let store = self.open_store_locked(&mut inner, &persona_id)?;
+        if kind == AsrJobKind::Quick {
+            let _ = store.set_utterance_status(&utterance_id, UtteranceStatus::Interrupted);
+        }
+        store
+            .append_session_event(
+                &session_id,
+                "asr.cancelled",
+                json!({
+                    "job_id": job_id,
+                    "utterance_id": utterance_id,
+                    "reason": reason,
+                }),
+            )
+            .map_err(store_proto_err)?;
+        self.publish_locked(&mut inner, &persona_id, &session_id)?;
+        let view = inner
+            .asr_jobs
+            .get(job_id)
+            .map(|j| j.view())
+            .ok_or_else(|| proto_err("internal", "job disappeared"))?;
+        Ok(view)
     }
 
     fn transcript_quality(
@@ -2262,7 +2672,7 @@ impl Gateway {
     }
 
     fn transcript_select(
-        &self,
+        self: &Arc<Self>,
         ctx: &CmdContext,
         utterance_id: &str,
         revision_id: &str,
@@ -2279,6 +2689,7 @@ impl Gateway {
             .map_err(store_proto_err)?;
         self.publish_locked(&mut inner, &persona, &session)?;
         drop(inner);
+        self.advance_session(&persona, &session);
         serde_json::to_value(result)
             .map_err(|e| proto_err("internal", format!("serialize: {e}")))
     }
@@ -2302,7 +2713,7 @@ impl Gateway {
     }
 
     fn queue_enqueue(
-        &self,
+        self: &Arc<Self>,
         ctx: &CmdContext,
         utterance_id: &str,
         kind: Option<&str>,
@@ -2318,6 +2729,7 @@ impl Gateway {
         let entry = store.enqueue_utterance(req).map_err(store_proto_err)?;
         self.publish_locked(&mut inner, &persona, &session)?;
         drop(inner);
+        self.advance_session(&persona, &session);
         serde_json::to_value(entry)
             .map_err(|e| proto_err("internal", format!("serialize: {e}")))
     }
@@ -2381,18 +2793,43 @@ impl Gateway {
     }
 
     fn queue_activate(
-        &self,
+        self: &Arc<Self>,
         ctx: &CmdContext,
         session_id: Option<&str>,
     ) -> Result<Value, ProtocolError> {
         let (persona, session) = self.resolve_session_arg(ctx, session_id)?;
         let mut inner = self.lock_inner()?;
         let store = self.open_store_locked(&mut inner, &persona)?;
-        let entry = store.activate_next_queued(&session).map_err(store_proto_err)?;
-        self.publish_locked(&mut inner, &persona, &session)?;
+        store.get_session(&session).map_err(store_proto_err)?;
+        if let Some(rt) = inner.sessions.get(&(persona.clone(), session.clone())) {
+            if !rt.state.is_idle() || rt.active_turn.is_some() {
+                return Err(proto_err(
+                    "turn_active",
+                    "session already has an active turn",
+                ));
+            }
+        }
+        let entry = self.start_next_turn_locked(&mut inner, &persona, &session)?;
         drop(inner);
-        serde_json::to_value(entry)
-            .map_err(|e| proto_err("internal", format!("serialize: {e}")))
+        match entry {
+            Some(entry) => serde_json::to_value(entry)
+                .map_err(|e| proto_err("internal", format!("serialize: {e}"))),
+            None => {
+                let queue = self
+                    .open_persona_store(&persona)?
+                    .list_queue(&session)
+                    .map_err(store_proto_err)?;
+                let has_queued = queue.iter().any(|e| e.state == crate::store::QueueState::Queued);
+                if has_queued {
+                    Err(proto_err(
+                        "no_transcript",
+                        "queued utterance has no selected transcript yet",
+                    ))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+        }
     }
 
     fn asr_jobs(
@@ -2419,63 +2856,19 @@ impl Gateway {
         job_id: &str,
         reason: &str,
     ) -> Result<Value, ProtocolError> {
-        let mut inner = self.lock_inner()?;
-        let job = inner
-            .asr_jobs
-            .get(job_id)
-            .ok_or_else(|| proto_err("not_found", format!("ASR job {job_id} not found")))?;
-        if let Some(ctx_session) = &ctx.session_id {
-            if &job.session_id != ctx_session {
-                return Err(proto_err("not_found", "ASR job belongs to another session"));
+        {
+            let inner = self.lock_inner()?;
+            let job = inner
+                .asr_jobs
+                .get(job_id)
+                .ok_or_else(|| proto_err("not_found", format!("ASR job {job_id} not found")))?;
+            if let Some(ctx_session) = &ctx.session_id {
+                if &job.session_id != ctx_session {
+                    return Err(proto_err("not_found", "ASR job belongs to another session"));
+                }
             }
         }
-        let persona_id = job.persona_id.clone();
-        let session_id = job.session_id.clone();
-        let utterance_id = job.utterance_id.clone();
-        let kind = job.kind;
-        let current_state = job.state.clone();
-        let cancel = job.cancel.clone();
-        let next = match advance_job_return(
-            &current_state,
-            JobEvent::Cancel {
-                job_id: JobId::new(job_id.to_string()),
-                reason: reason.to_string(),
-            },
-        ) {
-            Ok(next) => next,
-            Err(reject) => {
-                return Err(proto_err(
-                    "invalid_state",
-                    format!("cannot cancel ASR job: {reject:?}"),
-                ));
-            }
-        };
-        if let Some(job) = inner.asr_jobs.get_mut(job_id) {
-            job.state = next;
-        }
-        cancel.cancel();
-        let store = self.open_store_locked(&mut inner, &persona_id)?;
-        if kind == AsrJobKind::Quick {
-            let _ = store.set_utterance_status(&utterance_id, UtteranceStatus::Interrupted);
-        }
-        store
-            .append_session_event(
-                &session_id,
-                "asr.cancelled",
-                json!({
-                    "job_id": job_id,
-                    "utterance_id": utterance_id,
-                    "reason": reason,
-                }),
-            )
-            .map_err(store_proto_err)?;
-        self.publish_locked(&mut inner, &persona_id, &session_id)?;
-        let view = inner
-            .asr_jobs
-            .get(job_id)
-            .map(|j| j.view())
-            .ok_or_else(|| proto_err("internal", "job disappeared"))?;
-        drop(inner);
+        let view = self.cancel_asr_job_internal(job_id, reason)?;
         serde_json::to_value(view)
             .map_err(|e| proto_err("internal", format!("serialize: {e}")))
     }

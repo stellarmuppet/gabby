@@ -24,6 +24,18 @@ hard_ratio = 0.90
 
 # Logical model aliases. Each maps to a Loom deployment id + preset (+ optional
 # endpoint override and free-form attributes).
+[turn]
+# Maximum model tool rounds per turn.
+tool_step_cap = 6
+# Model streaming step timeout, caller-side extension/rebuild ack timeout,
+# and cancellable tool-job timeout (milliseconds).
+model_timeout_ms = 180000
+extension_timeout_ms = 120000
+tool_timeout_ms = 60000
+# Automatic ephemeral progress feedback cue delay and per-session rate limit.
+auto_feedback_delay_ms = 2500
+feedback_rate_limit_ms = 4000
+
 [aliases.chat]
 deployment = "Qwen/Qwen4-35B-A3B"
 preset = "fp8-paged-dflash2"
@@ -39,3 +51,9 @@ preset = "cold"
 [aliases.tts]
 deployment = "Qwen/Qwen3-TTS-12Hz-1.7B"
 preset = "custom"
+
+# Deployment-specific default voice (logical alias config; resolved voice
+# precedence: utterance <voice> override > session voice tweak > persona voice
+# default > this alias default).
+[aliases.tts.attributes]
+voice = "ryan"

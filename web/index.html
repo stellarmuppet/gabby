@@ -8,7 +8,7 @@
   :root { color-scheme: dark; --bg:#11161b; --panel:#182028; --border:#2b3742; --text:#dce6ee; --muted:#8ea3b5; --accent:#4ea8de; --ok:#5ec48a; --warn:#e5b567; --err:#e06c75; }
   * { box-sizing: border-box; }
   body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--text); }
-  header { display:flex; gap:12px; align-items:center; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--border); position:sticky; top:0; z-index:2; }
+  header { display:flex; gap:12px; align-items:center; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--border); position:sticky; top:0; z-index:2; flex-wrap:wrap; }
   header h1 { font-size:16px; margin:0; }
   #conn-status { padding:2px 8px; border-radius:10px; background:#33414d; }
   #conn-status.ok { background:#234d38; color:var(--ok); }
@@ -17,11 +17,13 @@
   section { background:var(--panel); border:1px solid var(--border); border-radius:6px; padding:10px; min-width:0; }
   section.wide { grid-column: 1 / -1; }
   h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:0 0 8px; }
+  h3 { font-size:12px; color:var(--muted); margin:8px 0 4px; }
   button { background:#243443; color:var(--text); border:1px solid var(--border); border-radius:4px; padding:4px 8px; cursor:pointer; }
   button:hover { border-color:var(--accent); }
   button.active { border-color:var(--ok); color:var(--ok); }
   button:disabled { opacity:.5; cursor:default; }
   input, select, textarea { background:#0e1318; color:var(--text); border:1px solid var(--border); border-radius:4px; padding:4px 6px; }
+  input[type="checkbox"] { padding:0; }
   .row { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin:4px 0; }
   .list { display:flex; gap:6px; flex-wrap:wrap; }
   .item { border:1px solid var(--border); border-radius:4px; padding:6px; margin:6px 0; background:#141b22; }
@@ -32,7 +34,15 @@
   .rev { display:flex; gap:8px; align-items:center; padding:3px 0; border-top:1px dashed var(--border); }
   .rev.selected { color:var(--ok); }
   .pill { display:inline-block; padding:1px 6px; border-radius:9px; background:#2c3a47; font-size:11px; color:var(--muted); }
+  .pill.ok { color:var(--ok); }
+  .pill.warn { color:var(--warn); }
+  .pill.err { color:var(--err); }
+  .response-text { font-size:16px; margin:4px 0; white-space:pre-wrap; }
+  .cue { border:1px dashed var(--border); border-radius:4px; padding:4px 6px; margin:4px 0; }
   #error { color:var(--err); padding:6px 16px; min-height:20px; }
+  #turn-status.ok { color:var(--ok); }
+  #turn-status.err { color:var(--err); }
+  #turn-status.warn { color:var(--warn); }
   @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -42,6 +52,8 @@
   <span id="conn-status">disconnected</span>
   <span id="persona-summary" class="muted"></span>
   <span id="session-summary" class="muted"></span>
+  <span id="turn-status" class="muted">idle</span>
+  <span id="playback-status" class="muted">playback: idle</span>
 </header>
 <div id="error"></div>
 <main>
@@ -63,7 +75,63 @@
       <button id="create-session">Create session</button>
       <button id="refresh">Refresh snapshot</button>
     </div>
+    <div class="row">
+      <input id="fork-source-id" placeholder="source session">
+      <input id="fork-new-id" placeholder="new fork id">
+      <input id="fork-rev" placeholder="context rev (optional)">
+      <button id="fork-session">Fork</button>
+    </div>
+    <div class="row">
+      <input id="bootstrap-new-id" placeholder="new session id">
+      <input id="bootstrap-summary" placeholder="summary/context blob">
+      <button id="bootstrap-session">Bootstrap</button>
+    </div>
     <div id="session-list" class="list"></div>
+  </section>
+
+  <section class="wide">
+    <h2>Turn, Response &amp; Speech</h2>
+    <div class="row">
+      <input id="turn-text" placeholder="Type a user turn (text utterance)" style="flex:1;min-width:240px">
+      <button id="send-turn-text">Send turn</button>
+      <button id="cancel-turn" disabled>Cancel turn</button>
+    </div>
+    <div id="turn-detail" class="muted">No active turn.</div>
+    <h3>Last final response</h3>
+    <div id="response-final" class="response-text muted">No response yet.</div>
+    <div class="row">
+      <label class="muted"><input id="playback-muted" type="checkbox"> Mute local playback</label>
+      <span id="playback-detail" class="muted"></span>
+    </div>
+    <h3>Ephemeral feedback cues</h3>
+    <div id="cue-list"><span class="muted">No feedback cues yet.</span></div>
+    <h3>Session voice tweak &amp; turn signal</h3>
+    <div class="row">
+      <input id="voice-id" placeholder="voice id">
+      <input id="voice-instructions" placeholder="voice instructions">
+      <input id="voice-speed" placeholder="speed 0.25-4">
+      <input id="voice-seed" placeholder="seed">
+    </div>
+    <div class="row">
+      <select id="signal-style">
+        <option value="">response_style (default)</option>
+        <option value="natural">natural</option>
+        <option value="concise">concise</option>
+        <option value="warm">warm</option>
+        <option value="playful">playful</option>
+      </select>
+      <input id="signal-max-sentences" placeholder="max_sentences" style="width:120px">
+      <select id="signal-modality">
+        <option value="">response_modality (default)</option>
+        <option value="spoken">spoken</option>
+        <option value="spoken_and_displayed">spoken_and_displayed</option>
+        <option value="displayed_allowed">displayed_allowed</option>
+      </select>
+      <label class="muted"><input id="signal-close-mic" type="checkbox"> close_mic</label>
+      <button id="apply-settings">Apply session settings</button>
+      <button id="clear-settings">Clear session settings</button>
+    </div>
+    <div id="settings-summary" class="muted"></div>
   </section>
 
   <section>
@@ -101,11 +169,51 @@
   </section>
 
   <section>
+    <h2>Feedback Catalog &amp; Earcons</h2>
+    <div class="row">
+      <input id="cue-id" placeholder="cue id">
+      <input id="cue-spoken" placeholder="spoken text">
+      <input id="cue-display" placeholder="display text">
+      <select id="cue-channels">
+        <option value="both">both</option>
+        <option value="spoken">spoken</option>
+        <option value="displayed">displayed</option>
+      </select>
+      <select id="cue-earcon"><option value="">(no earcon)</option></select>
+      <button id="save-cue">Save cue</button>
+      <button id="delete-cue">Delete override</button>
+      <button id="refresh-cues">Refresh catalog</button>
+    </div>
+    <div id="feedback-catalog"></div>
+    <div id="earcon-list" class="muted"></div>
+  </section>
+
+  <section>
+    <h2>Context, Checkpoints &amp; Cache</h2>
+    <div class="row">
+      <button id="refresh-stats">Refresh context stats</button>
+      <button id="compact-trigger">Trigger compaction</button>
+      <span id="compaction-status" class="muted"></span>
+    </div>
+    <div id="context-summary" class="muted"></div>
+    <pre id="context-stats"></pre>
+  </section>
+
+  <section>
     <h2>Live Events</h2>
     <div id="events-list"><span class="muted">No events yet.</span></div>
   </section>
 
   <section>
+    <h2>Daemon Log Tail</h2>
+    <div class="row">
+      <input id="log-limit" value="50" style="width:80px">
+      <button id="refresh-log">Fetch log tail</button>
+    </div>
+    <pre id="log-tail"></pre>
+  </section>
+
+  <section class="wide">
     <h2>Raw Protocol Inspector</h2>
     <pre id="raw-log"></pre>
   </section>

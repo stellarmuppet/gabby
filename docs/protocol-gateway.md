@@ -1,5 +1,10 @@
 # Public protocol, gateway, capture/queue/ASR, debug web UI (M3)
 
+> M4 extends this protocol with turn/feedback/settings/stats/log-tail
+> commands, `response.final`/`playback.*`/turn/tool/context events, SessionView
+> `active_turn`/`pending_switch`/`metadata`, and the full debug UI knobs; see
+> [`turn-loop.md`](turn-loop.md). M3 behavior below remains valid.
+
 Implementation: `src/protocol/{wire,view}.rs`, `src/daemons/{gateway,transport,wav}.rs`,
 `web/{index.html,app.js}`, `bin/gabbyd.rs`, `bin/gabby.rs`. Design references:
 §4, §5.2–§5.5, §6.2–§6.4, §7, §12.

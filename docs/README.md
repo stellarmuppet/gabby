@@ -17,6 +17,10 @@
   health check.
 - [`control-channel.md`](control-channel.md) — M2 versioned control schema and
   innermost streaming control-channel codec.
+- [`turn-loop.md`](turn-loop.md) — M4 session/turn/context state machine,
+  queue consumption, prompt assembly, control/tool outcomes, feedback catalog,
+  TTS speech actor, canonical commit + `<context-ack/>` extension/rebuild,
+  protocol additions, debug UI, tests/live smoke.
 - [`protocol-gateway.md`](protocol-gateway.md) — M3 public protocol gateway
   (HTTP/WS/SSE + Unix socket), capture/queue/ASR commands, state machines,
   debug web UI shell.

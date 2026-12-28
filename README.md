@@ -5,22 +5,36 @@ interaction with a local LLM (`chat` alias via `loom-serve`) and utterance-level
 speech models. It is an owned `stellarmuppet` project, written in Rust as a
 single unified Bazel codebase laid out like a C++ project.
 
-Current status: **M3 utturn input/protocol/debug UI shell** done after **M0
-foundation**, **M1 persona/session store**, and **M2 Loom backend + control
-codec** (epic `sw-ec0`, `sw-ec0.1`–`sw-ec0.4`): M0 dependency gate/config/home/
-JSONL logging/CLI/state-machine harness; M1 per-persona SQLite store
-(in-database schema version + `gabby db upgrade`, daemon hard-fail), session
-files/snapshots, history/log v1 records, utterances/revisions/artifacts,
-durable queue, context revisions, fork/bootstrap/checkpoint hooks, recovery;
-M2 `LoomBackend` port + HTTP/SSE adapter, logical model aliases, canonical
-history renderer, cache/checkpoint manager with explicit `RebuildingContext`,
-schema-driven streaming control-channel codec, fake Loom fixture, `gabby
-health`; M3 public protocol gateway (HTTP/WS/SSE `:8090` + Unix socket),
-debug-quality web UI shell using only the public protocol, surface binding +
-capture state machines (`utturn` capture/upload → WAV artifact → quick ASR
-`quick-asr`, quality ASR `quality-asr` command), immutable transcript
-revisions/selection, durable queue commands, ASR job state machine/timeouts/
-cancel, live event broadcast/replay. The design snapshot is `docs/design.md`;
+Current status: **M4 turn loop + full debug UI** done after **M0 foundation**,
+**M1 persona/session store**, **M2 Loom backend + control codec**, and **M3
+utturn input/protocol/debug UI shell** (epic `sw-ec0`, `sw-ec0.1`–`sw-ec0.5`):
+M0 dependency gate/config/home/JSONL logging/CLI/state-machine harness; M1
+per-persona SQLite store (in-database schema version + `gabby db upgrade`,
+daemon hard-fail), session files/snapshots, history/log v1 records,
+utterances/revisions/artifacts, durable queue, context revisions,
+fork/bootstrap/checkpoint hooks, recovery; M2 `LoomBackend` port + HTTP/SSE
+adapter, logical model aliases, canonical history renderer, cache/checkpoint
+manager with explicit `RebuildingContext`, schema-driven streaming
+control-channel codec, fake Loom fixture, `gabby health`; M3 public protocol
+gateway (HTTP/WS/SSE `:8090` + Unix socket), public-protocol debug UI shell,
+surface/capture state machines (`utturn` capture/upload → WAV → quick ASR,
+quality ASR command), immutable transcript revisions/selection, durable queue
+commands, ASR job machine/timeouts/cancel, live events/replay; M4 session/turn/
+context state machine + queue consumption, ephemeral prompt assembly
+(system/turn_suffix/TurnSignal/line discipline/history/tools/current
+utterance), streaming model generation decoded through the inner-most control
+codec, validated canonical outcomes (speak/silence/voice/earcon/feedback/
+close-audio), typed tool dispatch (`utterance.quality_transcribe`,
+`utterance.revise_transcript`, `session.switch`, `feedback.emit`,
+`earcon.play`, `turn.finish`) with structured tool error results, feedback cue
+catalog + automatic rate-limited progress cues + spoken TTS, TTS interaction/
+speech actor emitting live playback events overlapping context maintenance,
+canonical turn commit + snapshots, caller-side `<context-ack/>` extension hack
++ checkpoint pin/rebuild fallback, cooperative `turn_cancel`, `turn_text`
+command, and full debug-quality web UI knobs (turn send/cancel, response/
+voice/earcon/feedback/silence display, TTS WebAudio playback, feedback catalog
+editor, session settings, fork/bootstrap, context stats/log tail, raw
+inspector). The design snapshot is `docs/design.md`;
 the canonical design lives in the workspace at
 `/home/stella/media-hub-ws/docs/design/gabby.md`.
 
@@ -150,5 +164,8 @@ Canonical log record schema (`logs/gabbyd.jsonl`, `v: 1`): RFC3339 `ts`,
 - [docs/protocol-gateway.md](docs/protocol-gateway.md) — M3 public protocol
   (HTTP/WS/SSE + Unix socket), SessionView/attach/replay, capture/queue/ASR
   commands, surface/capture state machines, debug web UI
+- [docs/turn-loop.md](docs/turn-loop.md) — M4 turn/context state machine, queue
+  consumption, prompt assembly, control/tool outcomes, feedback catalog, TTS
+  speech actor, `<context-ack/>` extension/rebuild, full debug UI
 - [docs/skeleton.md](docs/skeleton.md) — repository layout and verification
 - License: Apache-2.0 (`LICENSE`, `NOTICE`)

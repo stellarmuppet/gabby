@@ -3,8 +3,9 @@
 Created 2026-12-27 as the fresh owned repo `stellarmuppet/gabby`
 (`sources/gabby`); M0 foundation landed 2026-12-28 (`sw-ec0.1`), M1
 persona/session store (`sw-ec0.2`), M2 Loom backend port + control-channel
-codec (`sw-ec0.3`), and M3 public protocol gateway + utturn capture/ASR +
-debug UI shell (`sw-ec0.4`).
+codec (`sw-ec0.3`), M3 public protocol gateway + utturn capture/ASR + debug UI
+shell (`sw-ec0.4`), and M4 turn loop + control/tool integration + feedback +
+TTS speech actor + context commit/extension + full debug UI (`sw-ec0.5`).
 
 ## Layout
 
@@ -17,16 +18,18 @@ src/                                      unified Rust library `//src:gabby`
   lib.rs                                  crate root and module map
   config/                                 settings (config.toml/aliases), home layout, JSONL logging
   core/                                   state-machine trait, exhaustive harness, JobMachine,
-                                          SurfaceBindingMachine, CaptureMachine
+                                          SurfaceBindingMachine, CaptureMachine, SessionMachine,
+                                          feedback catalog/throttle, outcome validation
   control/                                schema-driven v1 control-channel codec, line discipline
   protocol/                               v1 history/session-log JSONL record schemas; public protocol later
   store/                                  persona SQLite schema/migrations, session files/snapshots,
                                           utterances/revisions/artifacts, queue/turns/tool/feedback, recovery
   loom/                                   LoomBackend port, HTTP/SSE adapter, alias registry, cache/checkpoint
                                           manager, canonical history renderer, SSE parser, fake Loom fixture
-  daemons/                                event-driven actors placeholder (M3+)
+  daemons/                                gateway transport, session turn runner, speech actor,
+                                          capture/WAV helpers
 bin/                                      `gabbyd` gateway daemon + `gabby` admin/inspection/health CLI
-tests/                                    state-machine/store/control/loom/daemons/gateway tests + skeleton test
+tests/                                    state-machine/store/control/loom/daemons/gateway/turn tests + skeleton test
 web/                                      debug-quality UI shell (public protocol only: /v1/ws)
 docs/                                     design snapshot, build, state-machines, skeleton notes
 scripts/ci.sh                             Bazel build/test + version smoke checks
@@ -51,7 +54,7 @@ cd /home/stella/media-hub-ws/sources/gabby
 /home/stella/media-hub-ws/programs/hrx-system-tools/bin/bazel test //...
 ```
 
-Expected: `//tests:{skeleton,config,logging,state_machine,store_schema,store_session,store_data,control_codec,loom_render,loom_http,loom_cache,daemons_state,gateway}_test`
+Expected: `//tests:{skeleton,config,logging,state_machine,store_schema,store_session,store_data,control_codec,loom_render,loom_http,loom_cache,daemons_state,gateway,turn_state,turn_gateway}_test`
 pass;
 `//bin:gabbyd` and `//bin:gabby` build and report `--version` `0.1.0`. The
 persistent `loom-serve-live.service` on `127.0.0.1:8080` is the local Gabby

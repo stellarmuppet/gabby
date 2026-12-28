@@ -234,6 +234,61 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// Submit a typed/text utterance and enqueue a turn (public protocol path
+    /// for scripted agents and the debug UI without audio capture).
+    TurnText {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        surface_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coalesce_group: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel_group: Option<String>,
+    },
+    /// Cooperative cancel request for the active turn (cancellable generation
+    /// or tool job); non-cancellable commit/extension steps finish first.
+    TurnCancel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Merged feedback-cue catalog (built-ins + persona overrides/additions).
+    FeedbackList,
+    /// Create/override a persona-scoped feedback cue.
+    FeedbackSet {
+        cue_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spoken_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channels: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        earcon_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice: Option<Value>,
+    },
+    /// Remove a persona-scoped feedback cue override (built-ins remain).
+    FeedbackDelete {
+        cue_id: String,
+    },
+    /// Typed earcon id catalog.
+    EarconList,
+    /// Update session-level settings stored in session metadata (`voice`
+    /// utterance tweak, `turn_signal` override). `null` clears a setting;
+    /// omitted leaves it unchanged.
+    SessionSettings {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_signal: Option<Value>,
+    },
+    /// Checkpoint/cache/token-budget/context-revision diagnostics.
+    ContextStats,
+    /// Recent canonical daemon log records (public observability command).
+    LogTail {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

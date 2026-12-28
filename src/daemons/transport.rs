@@ -154,6 +154,9 @@ impl ConnectionHandler {
         if attachment.session_id != incoming.event.session_id {
             return None;
         }
+        if incoming.live_only {
+            return Some(ServerMessage::event(incoming.event.clone()));
+        }
         if incoming.event.rev <= attachment.last_sent_rev {
             return None;
         }
@@ -333,10 +336,12 @@ async fn handle_http(gateway: Arc<Gateway>, mut req: Request<Incoming>) -> Respo
                                 if incoming.event.session_id != session_id {
                                     continue;
                                 }
-                                if incoming.event.rev <= last_rev {
-                                    continue;
+                                if !incoming.live_only {
+                                    if incoming.event.rev <= last_rev {
+                                        continue;
+                                    }
+                                    last_rev = incoming.event.rev;
                                 }
-                                last_rev = incoming.event.rev;
                                 let payload = format!(
                                     "data: {}\n\n",
                                     serde_json::to_string(&incoming.event)

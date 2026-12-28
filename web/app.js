@@ -1,4 +1,4 @@
-// Gabby debug-quality web UI shell. Uses ONLY the public protocol:
+// Gabby debug-quality web UI. Uses ONLY the public protocol:
 // WebSocket /v1/ws (hello/attach/command/events) and static assets.
 (function () {
   'use strict';
@@ -20,6 +20,13 @@
     mediaStream: null,
     processor: null,
     captureUtteranceId: null,
+    lastFinal: null,
+    cues: [],
+    earcons: [],
+    feedbackCatalog: [],
+    contextStats: null,
+    muted: false,
+    playbacks: new Map(),
   };
 
   const $ = (id) => document.getElementById(id);
@@ -30,7 +37,7 @@
 
   function appendRaw(direction, payload) {
     state.rawLog.push(direction + ' ' + JSON.stringify(payload));
-    if (state.rawLog.length > 200) state.rawLog.shift();
+    if (state.rawLog.length > 300) state.rawLog.shift();
     $('raw-log').textContent = state.rawLog.join('\n');
   }
 
@@ -111,7 +118,7 @@
   function handleServerMessage(msg) {
     if (msg.type === 'event') {
       state.events.push(msg.event);
-      if (state.events.length > 100) state.events.shift();
+      if (state.events.length > 300) state.events.shift();
       renderEvents();
       onSessionEvent(msg.event);
       return;
@@ -127,9 +134,11 @@
       state.selectedPersona = msg.view.persona_id;
       state.events = (msg.replay && msg.replay.length ? msg.replay.slice() : []).concat(msg.view.last_events || []);
       state.events.sort((a, b) => a.rev - b.rev);
-      if (state.events.length > 100) state.events = state.events.slice(-100);
+      if (state.events.length > 300) state.events = state.events.slice(-300);
       if (msg.gap) showError('Attach gap: snapshot is fresh; some history was not replayed');
       renderAll();
+      refreshCatalog();
+      refreshStats();
       if (pending) pending.resolve(msg);
       return;
     }
@@ -158,18 +167,165 @@
   }
 
   function onSessionEvent(event) {
-    const terminal = event.type === 'transcript.revised' || event.type === 'utterance.captured' ||
-      event.type === 'utterance.queued' || event.type === 'utterance.cancelled' ||
-      event.type === 'utterance.coalesced' || event.type === 'utterance.completed' ||
-      event.type === 'capture.started' || event.type === 'capture.committed' ||
-      event.type === 'capture.aborted' || event.type === 'capture.timeout' ||
-      event.type === 'capture.disconnected' || event.type === 'capture.failed' ||
-      event.type === 'asr.completed' || event.type === 'asr.failed' || event.type === 'asr.cancelled' ||
-      event.type === 'surface.bound' || event.type === 'surface.switched';
-    if (terminal && state.view && event.session_id === state.view.session_id) {
+    switch (event.type) {
+      case 'response.final':
+        state.lastFinal = event.data;
+        renderFinal();
+        break;
+      case 'feedback.cue':
+        state.cues.push(event.data);
+        if (state.cues.length > 30) state.cues.shift();
+        renderCues();
+        if (event.data.earcon_id) playEarcon(event.data.earcon_id);
+        break;
+      case 'earcon.play':
+        playEarcon(event.data.id);
+        break;
+      case 'playback.started':
+        handlePlaybackStarted(event.data);
+        break;
+      case 'playback.audio':
+        handlePlaybackAudio(event.data);
+        break;
+      case 'playback.finished':
+        handlePlaybackEnded(event.data, 'finished');
+        break;
+      case 'playback.interrupted':
+        handlePlaybackEnded(event.data, 'interrupted');
+        break;
+      case 'playback.failed':
+        handlePlaybackEnded(event.data, 'failed: ' + (event.data.error || ''));
+        showError('TTS playback failed: ' + (event.data.error || 'unknown error'));
+        break;
+      default:
+        break;
+    }
+    const refreshTypes = [
+      'turn.phase', 'turn.completed', 'turn.failed', 'turn.cancelled', 'response.final',
+      'context.committed', 'context.rebuilt', 'context.rebuilding', 'checkpoint.pinned',
+      'session.switch_applied', 'surface.switched', 'surface.bound', 'feedback.cue',
+      'transcript.revised', 'utterance.captured', 'utterance.queued', 'utterance.cancelled',
+      'utterance.coalesced', 'utterance.completed', 'capture.started', 'capture.committed',
+      'capture.aborted', 'capture.timeout', 'capture.disconnected', 'capture.failed',
+      'asr.completed', 'asr.failed', 'asr.cancelled', 'tool.started', 'tool.finished',
+    ];
+    if (refreshTypes.includes(event.type) && state.view && event.session_id === state.view.session_id) {
       scheduleSnapshot();
+      if (event.type.startsWith('context.') || event.type === 'checkpoint.pinned') scheduleStats();
     }
   }
+
+  // ---- Local playback (TTS PCM chunks + typed earcons) ----
+
+  function ensureAudio() {
+    if (state.muted) return null;
+    if (!state.audioCtx) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return null;
+      state.audioCtx = new AudioCtx();
+    }
+    if (state.audioCtx.state === 'suspended') {
+      state.audioCtx.resume().catch(() => {});
+    }
+    return state.audioCtx;
+  }
+
+  function pcm16Base64ToFloat32(b64) {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const frameCount = Math.floor(bytes.length / 2);
+    const out = new Float32Array(frameCount);
+    const view = new DataView(bytes.buffer);
+    for (let i = 0; i < frameCount; i++) {
+      out[i] = view.getInt16(i * 2, true) / 32768;
+    }
+    return out;
+  }
+
+  function handlePlaybackStarted(data) {
+    state.playbacks.set(data.playback_id, {
+      kind: data.kind,
+      nextTime: 0,
+      sources: [],
+      frames: 0,
+      sampleRate: data.sample_rate || 24000,
+      cueId: data.cue_id || null,
+      turnId: data.turn_id || null,
+    });
+    updatePlaybackUi('playing (' + (data.kind || 'audio') + ', ' + (data.voice && data.voice.id ? data.voice.id : 'voice') + ')');
+  }
+
+  function handlePlaybackAudio(data) {
+    const pb = state.playbacks.get(data.playback_id);
+    if (!pb) return;
+    const ctx = ensureAudio();
+    const samples = pcm16Base64ToFloat32(data.pcm_base64 || '');
+    pb.frames += samples.length;
+    if (!ctx || !samples.length) return;
+    const rate = data.sample_rate || pb.sampleRate || 24000;
+    const buffer = ctx.createBuffer(1, samples.length, rate);
+    buffer.getChannelData(0).set(samples);
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(ctx.destination);
+    const now = ctx.currentTime;
+    if (pb.nextTime < now + 0.02) pb.nextTime = now + 0.02;
+    try {
+      src.start(pb.nextTime);
+      pb.nextTime += samples.length / rate;
+    } catch (_) {}
+    pb.sources.push(src);
+  }
+
+  function handlePlaybackEnded(data, status) {
+    const pb = state.playbacks.get(data.playback_id);
+    if (pb && status !== 'finished') {
+      for (const src of pb.sources) { try { src.stop(); } catch (_) {} }
+    }
+    state.playbacks.delete(data.playback_id);
+    const detail = data.playback_id + ' · ' + (data.kind || '') + ' · ' + status +
+      (data.frames !== undefined ? ' · frames ' + data.frames : '');
+    updatePlaybackUi(detail);
+  }
+
+  function updatePlaybackUi(text) {
+    $('playback-status').textContent = 'playback: ' + text;
+    $('playback-detail').textContent = state.playbacks.size
+      ? Array.from(state.playbacks.keys()).join(', ')
+      : 'idle';
+  }
+
+  function playEarcon(id) {
+    if (state.muted) return;
+    const ctx = ensureAudio();
+    if (!ctx) return;
+    const tones = {
+      ack: [660, 0.10],
+      attention: [880, 0.16],
+      done: [720, 0.14],
+      error: [220, 0.22],
+      listening: [440, 0.08],
+      thinking: [520, 0.08],
+    };
+    const spec = tones[id] || [600, 0.10];
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = spec[0];
+    const now = ctx.currentTime;
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(0.15, now + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + spec[1]);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    try {
+      osc.start(now);
+      osc.stop(now + spec[1] + 0.02);
+    } catch (_) {}
+  }
+
+  // ---- Snapshot refresh & rendering ----
 
   let snapshotTimer = null;
   function scheduleSnapshot() {
@@ -181,6 +337,34 @@
         if (view && view.session_id) { state.view = view; renderAll(); }
       }).catch(() => {});
     }, 80);
+  }
+
+  let statsTimer = null;
+  function scheduleStats() {
+    if (statsTimer) return;
+    statsTimer = setTimeout(() => {
+      statsTimer = null;
+      refreshStats();
+    }, 120);
+  }
+
+  function refreshStats() {
+    if (!state.view) return;
+    command({ command: 'context_stats' }).then((stats) => {
+      state.contextStats = stats;
+      renderStats();
+    }).catch(() => {});
+  }
+
+  function refreshCatalog() {
+    command({ command: 'feedback_list' }).then((list) => {
+      state.feedbackCatalog = list || [];
+      renderCatalog();
+    }).catch(() => {});
+    command({ command: 'earcon_list' }).then((list) => {
+      state.earcons = list || [];
+      renderEarcons();
+    }).catch(() => {});
   }
 
   function refreshPersonas() {
@@ -208,7 +392,10 @@
     renderSessions();
     renderView();
     renderEvents();
+    renderFinal();
+    renderCues();
     updateCaptureUi();
+    renderStats();
   }
 
   function renderPersonas() {
@@ -256,6 +443,8 @@
       const resp = await attach(state.selectedPersona, sessionId);
       state.view = resp.view;
       await refreshSnapshotAndSessions();
+      refreshCatalog();
+      refreshStats();
     } catch (e) {
       showError(e.message);
     }
@@ -279,14 +468,35 @@
     const view = state.view;
     const queueBox = $('queue-list');
     const uttBox = $('utterance-list');
+    const turnStatus = $('turn-status');
     if (!view) {
       queueBox.innerHTML = '<span class="muted">Attach to a session.</span>';
       uttBox.innerHTML = '<span class="muted">No session attached.</span>';
       $('surface-status').textContent = '';
+      turnStatus.textContent = 'idle';
+      turnStatus.className = 'muted';
+      $('turn-detail').textContent = 'No active turn.';
+      $('cancel-turn').disabled = true;
       return;
     }
     const bound = (view.bindings || []).some((b) => b.surface_id === SURFACE_ID && b.bound_session_id === view.session_id);
     $('surface-status').textContent = bound ? 'web-debug bound to ' + view.session_id : 'web-debug not bound';
+
+    if (view.active_turn) {
+      const t = view.active_turn;
+      turnStatus.textContent = 'turn ' + (t.session_state || t.phase);
+      turnStatus.className = 'warn';
+      $('turn-detail').textContent = 'turn ' + t.turn_id + ' · phase ' + t.phase + ' · step ' + t.step +
+        (t.tool ? ' · tool ' + t.tool : '') + ' · utterance ' + t.utterance_id +
+        (view.pending_switch ? ' · pending switch → ' + view.pending_switch : '');
+      $('cancel-turn').disabled = false;
+    } else {
+      turnStatus.textContent = view.compaction ? 'compacting' : 'idle';
+      turnStatus.className = 'ok';
+      $('turn-detail').textContent = view.pending_switch ? 'pending switch → ' + view.pending_switch : 'No active turn.';
+      $('cancel-turn').disabled = true;
+    }
+    $('settings-summary').textContent = 'session metadata: ' + JSON.stringify(view.metadata || {});
 
     queueBox.innerHTML = '';
     if (!view.queue || !view.queue.length) {
@@ -358,7 +568,7 @@
         revRow.className = 'rev' + (rev.revision_id === u.selected_revision_id ? ' selected' : '');
         const kind = document.createElement('span');
         kind.className = 'pill';
-        kind.textContent = rev.kind;
+        kind.textContent = rev.kind + (rev.metadata && rev.metadata.origin ? ' (' + rev.metadata.origin + ')' : '');
         revRow.appendChild(kind);
         const text = document.createElement('span');
         text.textContent = rev.text;
@@ -378,6 +588,101 @@
     }
   }
 
+  function renderFinal() {
+    const box = $('response-final');
+    const f = state.lastFinal;
+    if (!f) {
+      box.className = 'response-text muted';
+      box.textContent = 'No response yet.';
+      return;
+    }
+    box.className = 'response-text';
+    const outcome = f.outcome || {};
+    const parts = [];
+    if (outcome.kind === 'silence') {
+      parts.push('SILENCE (no speech)' + (f.close_audio ? ' · close_audio' : ''));
+    } else {
+      parts.push(outcome.text || '');
+      if (f.close_audio) parts.push('(close_audio)');
+    }
+    box.textContent = parts.join(' ');
+    const meta = [];
+    if (f.voice && f.voice.id) meta.push('voice=' + f.voice.id +
+      (f.voice.speed !== undefined && f.voice.speed !== null ? ' speed=' + f.voice.speed : '') +
+      (f.voice.instructions ? ' instructions="' + f.voice.instructions + '"' : ''));
+    if (f.earcons && f.earcons.length) meta.push('earcons=' + f.earcons.join(','));
+    if (f.feedback && f.feedback.length) meta.push('feedback=' + f.feedback.map((c) => c.cue_id).join(','));
+    if (f.speech_plan) meta.push('speech_plan=' + f.speech_plan.alias);
+    const detail = document.createElement('div');
+    detail.className = 'muted';
+    detail.textContent = 'turn ' + f.turn_id + ' · ' + meta.join(' · ');
+    box.appendChild(detail);
+  }
+
+  function renderCues() {
+    const box = $('cue-list');
+    box.innerHTML = '';
+    if (!state.cues.length) {
+      box.innerHTML = '<span class="muted">No feedback cues yet.</span>';
+      return;
+    }
+    for (const cue of state.cues.slice(-12).reverse()) {
+      const div = document.createElement('div');
+      div.className = 'cue';
+      const label = (cue.display_text || cue.spoken_text || cue.cue_id) +
+        (cue.earcon_id ? ' [earcon ' + cue.earcon_id + ']' : '');
+      div.textContent = label + ' · ' + cue.cue_id + ' · channels=' + cue.channels + ' · source=' + cue.source +
+        (cue.ephemeral ? ' · ephemeral' : '');
+      box.appendChild(div);
+    }
+  }
+
+  function renderCatalog() {
+    const box = $('feedback-catalog');
+    box.innerHTML = '';
+    for (const cue of state.feedbackCatalog) {
+      const div = document.createElement('div');
+      div.className = 'item';
+      div.textContent = cue.cue_id + ' · ' + cue.channels +
+        ' · spoken="' + (cue.spoken_text || '') + '"' +
+        ' · display="' + (cue.display_text || '') + '"' +
+        (cue.earcon_id ? ' · earcon=' + cue.earcon_id : '') +
+        (cue.builtin ? ' · builtin' : ' · persona');
+      box.appendChild(div);
+    }
+    const select = $('cue-earcon');
+    const current = select.value;
+    select.innerHTML = '<option value="">(no earcon)</option>';
+    for (const earcon of state.earcons) {
+      const opt = document.createElement('option');
+      opt.value = earcon.id;
+      opt.textContent = earcon.id + ' — ' + earcon.label;
+      select.appendChild(opt);
+    }
+    if (current) select.value = current;
+  }
+
+  function renderEarcons() {
+    $('earcon-list').textContent = 'earcons: ' + state.earcons.map((e) => e.id + ' (' + e.label + ')').join(', ');
+  }
+
+  function renderStats() {
+    const box = $('context-stats');
+    const summary = $('context-summary');
+    const view = state.view;
+    if (view) {
+      summary.textContent = 'context_rev ' + view.context_rev +
+        ' · checkpoint ' + (view.loom_checkpoint || '(none)') +
+        ' · last_context_tokens ' + (view.last_context_tokens === null || view.last_context_tokens === undefined ? '?' : view.last_context_tokens) +
+        ' · compaction ' + (view.compaction ? JSON.stringify(view.compaction) : 'idle');
+      $('compaction-status').textContent = view.compaction ? 'compacting (non-cancellable)' : 'not compacting';
+    } else {
+      summary.textContent = '';
+      $('compaction-status').textContent = '';
+    }
+    box.textContent = state.contextStats ? JSON.stringify(state.contextStats, null, 2) : '';
+  }
+
   function renderEvents() {
     const box = $('events-list');
     box.innerHTML = '';
@@ -385,7 +690,7 @@
       box.innerHTML = '<span class="muted">No events yet.</span>';
       return;
     }
-    for (const event of state.events.slice(-60)) {
+    for (const event of state.events.slice(-80).reverse()) {
       const div = document.createElement('div');
       div.className = 'item';
       div.textContent = '#' + event.rev + ' ' + event.type + ' ' + JSON.stringify(event.data || {});
@@ -550,6 +855,153 @@
     }).then(refreshSnapshotAndSessions).catch((e) => showError(e.message));
   }
 
+  function sendTurnText() {
+    if (!state.view) { showError('Attach to a session first'); return; }
+    const text = $('turn-text').value.trim();
+    if (!text) { showError('Turn text required'); return; }
+    ensureAudio();
+    command({ command: 'turn_text', text }).then(() => {
+      $('turn-text').value = '';
+      refreshSnapshotAndSessions();
+    }).catch((e) => showError(e.message));
+  }
+
+  function applySessionSettings() {
+    if (!state.view) { showError('Attach to a session first'); return; }
+    const voice = {};
+    const id = $('voice-id').value.trim();
+    const instructions = $('voice-instructions').value.trim();
+    const speedRaw = $('voice-speed').value.trim();
+    const seedRaw = $('voice-seed').value.trim();
+    if (id) voice.id = id;
+    if (instructions) voice.instructions = instructions;
+    if (speedRaw) {
+      const speed = Number(speedRaw);
+      if (!Number.isFinite(speed)) { showError('Voice speed must be a number'); return; }
+      voice.speed = speed;
+    }
+    if (seedRaw) {
+      if (!/^[0-9]+$/.test(seedRaw)) { showError('Voice seed must be an unsigned integer'); return; }
+      voice.seed = Number(seedRaw);
+    }
+    const signal = {};
+    const style = $('signal-style').value;
+    if (style) signal.response_style = style;
+    const maxRaw = $('signal-max-sentences').value.trim();
+    if (maxRaw) {
+      if (!/^[0-9]+$/.test(maxRaw)) { showError('max_sentences must be an integer'); return; }
+      signal.max_sentences = Number(maxRaw);
+    }
+    const modality = $('signal-modality').value;
+    if (modality) signal.response_modality = modality;
+    if ($('signal-close-mic').checked) signal.close_mic = true;
+    const payload = { command: 'session_settings' };
+    if (Object.keys(voice).length) payload.voice = voice;
+    if (Object.keys(signal).length) payload.turn_signal = signal;
+    if (!payload.voice && !payload.turn_signal) { showError('Set a voice tweak or turn signal option first'); return; }
+    command(payload).then((view) => {
+      if (view && view.session_id) { state.view = view; renderAll(); }
+    }).catch((e) => showError(e.message));
+  }
+
+  function clearSessionSettings() {
+    if (!state.view) { showError('Attach to a session first'); return; }
+    command({ command: 'session_settings', voice: null, turn_signal: null })
+      .then((view) => {
+        if (view && view.session_id) { state.view = view; renderAll(); }
+      }).catch((e) => showError(e.message));
+  }
+
+  function saveCue() {
+    const cueId = $('cue-id').value.trim();
+    if (!cueId) { showError('Cue id required'); return; }
+    const spoken = $('cue-spoken').value.trim();
+    const display = $('cue-display').value.trim();
+    const earcon = $('cue-earcon').value;
+    if (!spoken && !display && !earcon) { showError('Cue needs spoken text, display text, or an earcon'); return; }
+    const payload = {
+      command: 'feedback_set',
+      cue_id: cueId,
+      channels: $('cue-channels').value,
+    };
+    if (spoken) payload.spoken_text = spoken;
+    if (display) payload.display_text = display;
+    if (earcon) payload.earcon_id = earcon;
+    command(payload).then(() => {
+      $('cue-id').value = '';
+      $('cue-spoken').value = '';
+      $('cue-display').value = '';
+      refreshCatalog();
+    }).catch((e) => showError(e.message));
+  }
+
+  function deleteCue() {
+    const cueId = $('cue-id').value.trim();
+    if (!cueId) { showError('Cue id required'); return; }
+    command({ command: 'feedback_delete', cue_id: cueId })
+      .then(() => refreshCatalog())
+      .catch((e) => showError(e.message));
+  }
+
+  function forkSession() {
+    if (!state.selectedPersona) { showError('Select a persona first'); return; }
+    const source = $('fork-source-id').value.trim() || (state.view && state.view.session_id);
+    const newId = $('fork-new-id').value.trim();
+    if (!source || !newId) { showError('Source and new session ids required'); return; }
+    const payload = {
+      command: 'session_fork',
+      persona_id: state.selectedPersona,
+      source_session_id: source,
+      new_session_id: newId,
+    };
+    const rev = $('fork-rev').value.trim();
+    if (rev) payload.context_rev = Number(rev);
+    command(payload).then((record) => {
+      $('fork-new-id').value = '';
+      $('fork-rev').value = '';
+      return command({ command: 'session_list', persona_id: state.selectedPersona }).then((list) => {
+        state.sessions = list || [];
+        renderSessions();
+        return record;
+      });
+    }).catch((e) => showError(e.message));
+  }
+
+  function bootstrapSession() {
+    if (!state.selectedPersona) { showError('Select a persona first'); return; }
+    const newId = $('bootstrap-new-id').value.trim();
+    const summary = $('bootstrap-summary').value.trim();
+    if (!newId || !summary) { showError('New session id and summary required'); return; }
+    command({
+      command: 'session_bootstrap',
+      persona_id: state.selectedPersona,
+      new_session_id: newId,
+      seed_kind: 'context_blob',
+      summary_text: summary,
+    }).then(() => {
+      $('bootstrap-new-id').value = '';
+      $('bootstrap-summary').value = '';
+      return command({ command: 'session_list', persona_id: state.selectedPersona });
+    }).then((list) => {
+      state.sessions = list || [];
+      renderSessions();
+    }).catch((e) => showError(e.message));
+  }
+
+  function fetchLogTail() {
+    const limit = Number($('log-limit').value) || 50;
+    command({ command: 'log_tail', limit }).then((res) => {
+      const records = (res && res.records) || [];
+      $('log-tail').textContent = records.map((r) => JSON.stringify(r)).join('\n');
+    }).catch((e) => showError(e.message));
+  }
+
+  function triggerCompaction() {
+    command({ command: 'context_compact', mode: 'cooperative' })
+      .then(() => { refreshSnapshotAndSessions(); refreshStats(); })
+      .catch((e) => showError(e.message));
+  }
+
   $('create-persona').onclick = () => {
     const id = $('new-persona-id').value.trim();
     if (!id) { showError('Persona id required'); return; }
@@ -584,11 +1036,31 @@
     }).catch((e) => showError(e.message));
   };
   $('refresh').onclick = () => refreshSnapshotAndSessions();
+  $('fork-session').onclick = forkSession;
+  $('bootstrap-session').onclick = bootstrapSession;
   $('bind-surface').onclick = bindSurface;
   $('listen-start').onclick = startCapture;
   $('listen-stop').onclick = stopCapture;
   $('capture-abort').onclick = abortCapture;
   $('upload-wav').onclick = uploadWav;
+  $('send-turn-text').onclick = sendTurnText;
+  $('turn-text').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendTurnText(); });
+  $('cancel-turn').onclick = () => {
+    command({ command: 'turn_cancel', reason: 'debug ui' })
+      .then(() => refreshSnapshotAndSessions())
+      .catch((e) => showError(e.message));
+  };
+  $('apply-settings').onclick = applySessionSettings;
+  $('clear-settings').onclick = clearSessionSettings;
+  $('playback-muted').onchange = (e) => {
+    state.muted = e.target.checked;
+    if (state.muted && state.audioCtx) {
+      for (const pb of state.playbacks.values()) {
+        for (const src of pb.sources) { try { src.stop(); } catch (_) {} }
+        pb.sources = [];
+      }
+    }
+  };
   $('queue-coalesce').onclick = () => {
     const group = $('coalesce-group').value.trim();
     if (!group) { showError('Coalesce group required'); return; }
@@ -605,6 +1077,12 @@
     command({ command: 'queue_activate' })
       .then(refreshSnapshotAndSessions).catch((e) => showError(e.message));
   };
+  $('save-cue').onclick = saveCue;
+  $('delete-cue').onclick = deleteCue;
+  $('refresh-cues').onclick = refreshCatalog;
+  $('refresh-stats').onclick = refreshStats;
+  $('compact-trigger').onclick = triggerCompaction;
+  $('refresh-log').onclick = fetchLogTail;
 
   connect();
 })();

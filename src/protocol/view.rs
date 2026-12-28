@@ -4,7 +4,7 @@
 //! SessionView snapshot types exposed to user agents (design §7).
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::protocol::records::SessionEvent;
 use crate::store::{
@@ -49,4 +49,8 @@ pub struct SessionView {
     pub last_events: Vec<SessionEvent>,
     pub loom_checkpoint: Option<String>,
     pub last_context_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_switch: Option<String>,
+    #[serde(default)]
+    pub metadata: Map<String, Value>,
 }

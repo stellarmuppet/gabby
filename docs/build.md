@@ -71,7 +71,9 @@ use_repo(crate, "crates")
   (bundled SQLite), `uuid`, and `sha2`; M2 added approved `tokio` (now with
   `signal`), `reqwest` (no TLS features), `futures-util`, `base64`; M3 added
   approved `hyper`, `hyper-util`, `http-body-util`, `tokio-tungstenite`
-  (handshake only), and `bytes`, updating both lockfiles each time.
+  (handshake only), and `bytes`, updating both lockfiles each time. M4 added
+  no new crates (turn loop/TTS actor/control integration use the existing
+  confirmed base set).
 - `.bazelrc` uses `common --lockfile_mode=error`. After changing crate specs,
   repin explicitly and commit both lockfiles:
 
@@ -93,5 +95,6 @@ cd /home/stella/media-hub-ws/sources/gabby
 (`skeleton_test`, `config_test`, `logging_test`, `state_machine_test`,
 `store_schema_test`, `store_session_test`, `store_data_test`,
 `control_codec_test`, `loom_render_test`, `loom_http_test`,
-`loom_cache_test` in M2, plus `daemons_state_test` and `gateway_test` in M3),
-and smoke-checks both binaries' `--version` output.
+`loom_cache_test` in M2, plus `daemons_state_test` and `gateway_test` in M3,
+and `turn_state_test` + `turn_gateway_test` in M4), and smoke-checks both
+binaries' `--version` output.

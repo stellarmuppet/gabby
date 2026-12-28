@@ -7,11 +7,15 @@
 //! turn/TTS/scheduler actors arrive in later milestones.
 
 pub mod gateway;
+pub mod session;
+pub mod speech;
 pub mod transport;
 pub mod wav;
 
 pub use gateway::{
     AsrJobKind, AsrJobStatus, AsrJobView, Gateway, GatewayError, GatewayEvent, GatewayOptions,
 };
+pub use session::EXTENSION_INSTRUCTION;
+pub use speech::{ResolvedVoice, SpeechActor, SpeechPlan};
 pub use transport::{bind_unix_listener, serve_http, serve_unix};
 pub use wav::{WavError, WavInfo, encode_wav_pcm16, parse_wav_pcm16};

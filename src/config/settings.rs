@@ -124,10 +124,42 @@ impl ModelAlias {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
+pub struct TurnConfig {
+    /// Maximum model tool rounds within one turn (each round = one batch).
+    pub tool_step_cap: u32,
+    /// End-to-end timeout for one model streaming step (milliseconds).
+    pub model_timeout_ms: u64,
+    /// Timeout for the caller-side context-extension/rebuild ack request.
+    pub extension_timeout_ms: u64,
+    /// Timeout for cancellable tool jobs (e.g. quality ASR).
+    pub tool_timeout_ms: u64,
+    /// Delay before an automatic ephemeral progress feedback cue is emitted
+    /// while waiting on the model or a tool.
+    pub auto_feedback_delay_ms: u64,
+    /// Minimum interval between automatic progress cues per session.
+    pub feedback_rate_limit_ms: u64,
+}
+
+impl Default for TurnConfig {
+    fn default() -> Self {
+        Self {
+            tool_step_cap: 6,
+            model_timeout_ms: 180_000,
+            extension_timeout_ms: 120_000,
+            tool_timeout_ms: 60_000,
+            auto_feedback_delay_ms: 2_500,
+            feedback_rate_limit_ms: 4_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct GabbyConfig {
     pub server: ServerConfig,
     pub loom: LoomConfig,
     pub context: ContextConfig,
+    pub turn: TurnConfig,
     /// Logical alias -> backend mapping. Defaults to empty; the committed
     /// `config.example.toml` supplies mappings for the provisioned stack.
     pub aliases: BTreeMap<String, ModelAlias>,
@@ -139,6 +171,7 @@ impl Default for GabbyConfig {
             server: ServerConfig::default(),
             loom: LoomConfig::default(),
             context: ContextConfig::default(),
+            turn: TurnConfig::default(),
             aliases: BTreeMap::new(),
         }
     }
@@ -251,6 +284,19 @@ impl GabbyConfig {
             if let Some(endpoint) = &alias.endpoint {
                 validate_endpoint(&format!("aliases.{name}.endpoint"), endpoint)?;
             }
+        }
+        if self.turn.tool_step_cap == 0 {
+            return Err(ConfigError::Validation(
+                "turn.tool_step_cap must be greater than zero".to_string(),
+            ));
+        }
+        if self.turn.model_timeout_ms == 0
+            || self.turn.extension_timeout_ms == 0
+            || self.turn.tool_timeout_ms == 0
+        {
+            return Err(ConfigError::Validation(
+                "turn timeouts must be greater than zero".to_string(),
+            ));
         }
         Ok(())
     }

@@ -14,10 +14,12 @@
 //! pattern, executed by tokio task actors.
 
 pub mod capture;
+pub mod feedback;
 pub mod harness;
 pub mod job;
 pub mod state_machine;
 pub mod surface;
+pub mod turn;
 
 pub use capture::{
     CaptureAction, CaptureEvent, CaptureMachine, CaptureReject, CaptureState,
@@ -27,4 +29,13 @@ pub use job::{JobAction, JobEvent, JobId, JobMachine, JobReject, JobState};
 pub use state_machine::{StateMachine, StepResult, Transition};
 pub use surface::{
     SurfaceAction, SurfaceBindingMachine, SurfaceEvent, SurfaceReject, SurfaceState,
+};
+pub use feedback::{
+    CueChannels, EarconDef, FeedbackCueDef, FeedbackThrottle, builtin_earcons,
+    builtin_feedback_cues, cue_supports_channels, find_cue, find_earcon, merge_catalog,
+    validate_voice_directive,
+};
+pub use turn::{
+    FeedbackCueRef, OutcomeError, OutcomeKind, ResponseOutcome, SessionMachine, SessionState,
+    TurnAction, TurnEvent, TurnMachineEnv, TurnReject, validate_final_outcome,
 };

@@ -29,7 +29,7 @@ fn states() -> Vec<SessionState> {
         SessionState::ExtendingContext { turn_id: "t1".into(), context_rev: 3 },
         SessionState::Cancelling { turn_id: "t1".into() },
         SessionState::BargeInRecording { barge_in_id: "b1".into() },
-        SessionState::Compacting { kind: "cooperative".into() },
+        SessionState::Compacting { kind: "cooperative".into(), turn_id: None },
         SessionState::RebuildingContext {
             reason: "cache miss".into(),
             turn_id: Some("t1".into()),
@@ -396,7 +396,7 @@ fn session_machine_exhaustive_edge_sweep() {
     for state in [
         SessionState::Finalizing { turn_id: "t1".into() },
         SessionState::ExtendingContext { turn_id: "t1".into(), context_rev: 3 },
-        SessionState::Compacting { kind: "cooperative".into() },
+        SessionState::Compacting { kind: "cooperative".into(), turn_id: None },
         SessionState::RebuildingContext { reason: "r".into(), turn_id: Some("t1".into()), context_rev: None },
     ] {
         let reject = machine
@@ -493,7 +493,10 @@ fn session_machine_exhaustive_edge_sweep() {
         .unwrap()
         .next
         .clone();
-    assert_eq!(compacting, SessionState::Compacting { kind: "cooperative".into() });
+    assert_eq!(
+        compacting,
+        SessionState::Compacting { kind: "cooperative".into(), turn_id: None }
+    );
     assert!(matches!(
         machine
             .step(&compacting, TurnEvent::Cancel { turn_id: "t1".into() }, &env)
@@ -525,6 +528,102 @@ fn session_machine_exhaustive_edge_sweep() {
         .next
         .clone();
     assert!(matches!(failed, SessionState::Failed { .. }));
+
+    // Forced compaction from Preparing keeps turn correlation and returns to
+    // Preparing on completion; failure goes to Failed{turn_id}.
+    let preparing_state = SessionState::Preparing { turn_id: "t1".into() };
+    let forced = machine
+        .step(
+            &preparing_state,
+            TurnEvent::StartCompaction { kind: "forced".into() },
+            &env,
+        )
+        .transition()
+        .unwrap()
+        .next
+        .clone();
+    assert_eq!(
+        forced,
+        SessionState::Compacting {
+            kind: "forced".into(),
+            turn_id: Some("t1".into())
+        }
+    );
+    assert!(matches!(
+        machine
+            .step(&forced, TurnEvent::Cancel { turn_id: "t1".into() }, &env)
+            .reject(),
+        Some(TurnReject::NotCancellable { phase: "compacting" })
+    ));
+    assert_eq!(
+        machine
+            .step(&forced, TurnEvent::CompactionCompleted, &env)
+            .transition()
+            .unwrap()
+            .next,
+        SessionState::Preparing { turn_id: "t1".into() }
+    );
+    let forced_failed = machine
+        .step(
+            &forced,
+            TurnEvent::CompactionFailed { reason: "summary failed".into() },
+            &env,
+        )
+        .transition()
+        .unwrap()
+        .next
+        .clone();
+    assert_eq!(
+        forced_failed,
+        SessionState::Failed {
+            turn_id: Some("t1".into()),
+            reason: "summary failed".into()
+        }
+    );
+
+    // Budget edges against 256K defaults: 209,715 soft / 235,929 hard and
+    // output headroom 32,768.
+    let limits = gabby::core::BudgetLimits {
+        max_tokens: 262_144,
+        soft_threshold_tokens: 209_715,
+        hard_threshold_tokens: 235_929,
+        output_headroom_tokens: 32_768,
+    };
+    let at = |input| gabby::core::evaluate_budget(input, None, &limits);
+    assert!(!at(209_714).soft_exceeded);
+    assert!(at(209_715).soft_exceeded);
+    assert!(!at(209_715).hard_exceeded);
+    assert_eq!(at(235_928).hard_reason, Some(gabby::core::HardBudgetReason::OutputHeadroom));
+    assert!(at(235_928).hard_exceeded); // 235928 + 32768 > 262144
+    assert!(!at(229_376).hard_exceeded); // exactly max_tokens with headroom
+    assert_eq!(
+        at(229_377).hard_reason,
+        Some(gabby::core::HardBudgetReason::OutputHeadroom)
+    );
+    assert_eq!(
+        at(235_929).hard_reason,
+        Some(gabby::core::HardBudgetReason::HardThreshold)
+    );
+    assert_eq!(at(0).effective_hard_tokens, 229_376);
+    assert!(at(0).output_budget == 32_768);
+    // Requested per-request output budget overrides headroom reservation.
+    let requested = gabby::core::evaluate_budget(229_377, Some(1_000), &limits);
+    assert!(!requested.hard_exceeded);
+    assert_eq!(requested.output_budget, 1_000);
+    let tight_limits = gabby::core::BudgetLimits {
+        max_tokens: 1_000,
+        soft_threshold_tokens: 800,
+        hard_threshold_tokens: 950,
+        output_headroom_tokens: 100,
+    };
+    assert!(gabby::core::evaluate_budget(850, None, &tight_limits).soft_exceeded);
+    assert!(!gabby::core::evaluate_budget(850, None, &tight_limits).hard_exceeded);
+    assert!(gabby::core::evaluate_budget(901, None, &tight_limits).hard_exceeded); // +100 > 1000
+    assert!(!gabby::core::evaluate_budget(900, None, &tight_limits).hard_exceeded); // exactly 1000
+    assert_eq!(
+        gabby::core::evaluate_budget(950, None, &tight_limits).hard_reason,
+        Some(gabby::core::HardBudgetReason::HardThreshold)
+    );
 
     // Implemented via harness ensures total transitions/rejections.
     assert!(report.rejected > 0 && report.transitioned > 0);

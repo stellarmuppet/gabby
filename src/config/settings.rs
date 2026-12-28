@@ -80,6 +80,9 @@ pub struct ContextConfig {
     pub soft_ratio: f64,
     /// Hard threshold ratio: forces stop-the-world compaction before a turn.
     pub hard_ratio: f64,
+    /// Output/tool token headroom reserved when checking the hard budget;
+    /// overridable per request by chat sampling `max_tokens` when configured.
+    pub output_headroom_tokens: u32,
 }
 
 impl Default for ContextConfig {
@@ -88,6 +91,7 @@ impl Default for ContextConfig {
             max_tokens: DEFAULT_CONTEXT_MAX_TOKENS,
             soft_ratio: DEFAULT_SOFT_RATIO,
             hard_ratio: DEFAULT_HARD_RATIO,
+            output_headroom_tokens: 32768,
         }
     }
 }
@@ -266,6 +270,12 @@ impl GabbyConfig {
             return Err(ConfigError::Validation(format!(
                 "context thresholds must satisfy 0 < soft_ratio < hard_ratio <= 1 (got soft={}, hard={})",
                 context.soft_ratio, context.hard_ratio
+            )));
+        }
+        if context.output_headroom_tokens > context.max_tokens {
+            return Err(ConfigError::Validation(format!(
+                "context.output_headroom_tokens ({}) must not exceed context.max_tokens ({})",
+                context.output_headroom_tokens, context.max_tokens
             )));
         }
 

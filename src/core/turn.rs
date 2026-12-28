@@ -52,6 +52,7 @@ pub enum SessionState {
     },
     Compacting {
         kind: String,
+        turn_id: Option<String>,
     },
     RebuildingContext {
         reason: String,
@@ -93,7 +94,7 @@ impl SessionState {
             | SessionState::ExtendingContext { turn_id, .. }
             | SessionState::Cancelling { turn_id } => Some(turn_id),
             SessionState::BargeInRecording { barge_in_id } => Some(barge_in_id),
-            SessionState::Compacting { .. } => None,
+            SessionState::Compacting { turn_id, .. } => turn_id.as_deref(),
             SessionState::RebuildingContext { turn_id, .. }
             | SessionState::Failed { turn_id, .. } => turn_id.as_deref(),
         }
@@ -707,22 +708,67 @@ impl StateMachine for SessionMachine {
                     );
                 }
                 StepResult::transitioned(
-                    SessionState::Compacting { kind },
+                    SessionState::Compacting {
+                        kind,
+                        turn_id: None,
+                    },
                     vec![TurnAction::EmitPhase {
                         phase: "compacting",
                     }],
                 )
             }
-            (SessionState::Compacting { .. }, TurnEvent::CompactionCompleted) => {
+            (SessionState::Preparing { turn_id }, TurnEvent::StartCompaction { kind }) => {
+                if kind.trim().is_empty() {
+                    return StepResult::rejected(
+                        state.clone(),
+                        TurnReject::InvalidArgument {
+                            event: "start_compaction",
+                            reason: "kind must not be empty".to_string(),
+                        },
+                    );
+                }
+                // Forced pre-turn compaction blocks in Preparing and returns to
+                // Preparing after the compacted canonical context is ready.
                 StepResult::transitioned(
-                    SessionState::Idle,
-                    vec![
-                        TurnAction::EmitPhase { phase: "idle" },
-                        TurnAction::EmitIdle,
-                    ],
+                    SessionState::Compacting {
+                        kind,
+                        turn_id: Some(turn_id.clone()),
+                    },
+                    vec![TurnAction::EmitPhase {
+                        phase: "compacting",
+                    }],
                 )
             }
-            (SessionState::Compacting { .. }, TurnEvent::CompactionFailed { reason }) => {
+            (
+                SessionState::Compacting {
+                    turn_id: None, ..
+                },
+                TurnEvent::CompactionCompleted,
+            ) => StepResult::transitioned(
+                SessionState::Idle,
+                vec![
+                    TurnAction::EmitPhase { phase: "idle" },
+                    TurnAction::EmitIdle,
+                ],
+            ),
+            (
+                SessionState::Compacting {
+                    turn_id: Some(turn_id),
+                    ..
+                },
+                TurnEvent::CompactionCompleted,
+            ) => StepResult::transitioned(
+                SessionState::Preparing {
+                    turn_id: turn_id.clone(),
+                },
+                vec![TurnAction::EmitPhase {
+                    phase: "preparing",
+                }],
+            ),
+            (
+                SessionState::Compacting { turn_id, .. },
+                TurnEvent::CompactionFailed { reason },
+            ) => {
                 if reason.trim().is_empty() {
                     return StepResult::rejected(
                         state.clone(),
@@ -734,7 +780,7 @@ impl StateMachine for SessionMachine {
                 }
                 StepResult::transitioned(
                     SessionState::Failed {
-                        turn_id: None,
+                        turn_id: turn_id.clone(),
                         reason,
                     },
                     vec![TurnAction::EmitTurnFailed],

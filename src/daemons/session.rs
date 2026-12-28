@@ -26,14 +26,15 @@ use uuid::Uuid;
 use crate::config::{LogLevel, now_rfc3339};
 use crate::control::{ControlSignal, FeedbackChannelSelection, VoiceDirective};
 use crate::core::{
-    CueChannels, EarconDef, FeedbackCueDef, FeedbackCueRef, OutcomeError, OutcomeKind,
-    ResponseOutcome, SessionMachine, SessionState, StateMachine, StepResult, TurnAction, TurnEvent,
-    TurnMachineEnv, builtin_earcons, cue_supports_channels, find_cue, find_earcon,
-    merge_catalog, validate_final_outcome, validate_voice_directive,
+    BudgetLimits, CueChannels, EarconDef, FeedbackCueDef, FeedbackCueRef, HardBudgetReason,
+    OutcomeError, OutcomeKind, ResponseOutcome, SessionMachine, SessionState, StateMachine,
+    StepResult, TurnAction, TurnEvent, TurnMachineEnv, builtin_earcons, cue_supports_channels,
+    evaluate_budget, find_cue, find_earcon, merge_catalog, validate_final_outcome,
+    validate_voice_directive,
 };
 use crate::daemons::gateway::{
-    ActiveTurnRuntime, AsrJobKind, Gateway, GatewayInner, PendingBargeIn, PendingSwitch,
-    SessionRuntime, proto_err, store_proto_err,
+    ActiveTurnRuntime, AsrJobKind, CompactionActive, Gateway, GatewayInner, PendingBargeIn,
+    PendingSwitch, SessionRuntime, proto_err, store_proto_err,
 };
 use crate::daemons::speech::{ResolvedVoice, SpeechPlan};
 use crate::loom::{
@@ -43,9 +44,10 @@ use crate::loom::{
 };
 use crate::protocol::records::{AssistantHistory, HistoryRecord};
 use crate::store::{
-    EnqueueRequest, FeedbackChannels, FeedbackCueInput, NewTranscriptRevision, NewUtterance,
-    PersonaStore, QueueState, SessionQueueEntry, TranscriptRevisionKind, TurnOrigin, TurnStatus,
-    UtteranceStatus, inspect_persona, read_session_text_file,
+    CommitContextRequest, ContextRevisionKind, EnqueueRequest, FeedbackChannels, FeedbackCueInput,
+    NewTranscriptRevision, NewUtterance, PersonaStore, QueueState, SessionQueueEntry,
+    TranscriptRevisionKind, TurnOrigin, TurnStatus, UtteranceStatus, inspect_persona,
+    read_session_text_file,
 };
 
 /// Ephemeral developer instruction appended to the caller-side extension
@@ -53,6 +55,18 @@ use crate::store::{
 pub const EXTENSION_INSTRUCTION: &str =
     "Context-extension turn: treat the conversation above as the canonical committed context. \
      Respond with only <context-ack/> and nothing user-visible.";
+
+/// Ephemeral developer instruction for the compaction turn. Never persisted in
+/// canonical history and never emitted in events.
+pub const COMPACTION_INSTRUCTION: &str =
+    "Context compaction turn: the session context is about to be compacted. Write one durable \
+     summary blob (summary_text) of the conversation so far. Preserve the user's name, \
+     preferences, important facts, decisions, instructions, and open tasks needed for future \
+     turns. Do not address the user or produce user-visible prose; call compaction.commit \
+     exactly once with the complete summary_text. This instruction, your reasoning, and tool \
+     scratch are ephemeral and are not saved.";
+
+pub const MAX_COMPACTION_SUMMARY_BYTES: usize = 128 * 1024;
 
 #[derive(Debug)]
 struct TurnError {
@@ -82,11 +96,38 @@ impl TurnError {
 enum AttemptFailure {
     Turn(TurnError),
     CacheBeforeCommit { error: TurnError, reason: String },
+    NeedForcedCompaction { input_tokens: u64, reason: String },
+}
+
+struct SoftCompactionTrigger {
+    trigger: String,
+    tokens: u32,
 }
 
 struct AttemptSuccess {
     context_rev: u64,
     metadata: Map<String, Value>,
+    soft_compaction: Option<SoftCompactionTrigger>,
+}
+
+#[derive(Debug, Clone)]
+struct CompactionResult {
+    context_rev: u64,
+    kind: String,
+    trigger: String,
+    pre_tokens: Option<u32>,
+    post_tokens: Option<u32>,
+    summary_chars: usize,
+    summary_blob_bytes: usize,
+    archive_path: Option<String>,
+    snapshot_path: String,
+    checkpoint: String,
+    pin_position: Option<u64>,
+    cache_rebuilt: bool,
+    cache_error: Option<String>,
+    model_usage: Value,
+    model_timings: Value,
+    model_stats: Value,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2202,9 +2243,9 @@ async fn run_turn(
         "internal",
         "turn task did not complete",
     ));
-    let mut attempt = 0u32;
+    let mut attempt = 1u32;
+    let mut forced_attempted = false;
     loop {
-        attempt += 1;
         match execute_turn_attempt(
             &gw,
             &persona_id,
@@ -2222,6 +2263,73 @@ async fn run_turn(
             Err(AttemptFailure::Turn(error)) => {
                 final_result = Err(error);
                 break;
+            }
+            Err(AttemptFailure::NeedForcedCompaction {
+                input_tokens,
+                reason,
+            }) => {
+                if forced_attempted {
+                    final_result = Err(TurnError::new("context_budget_exceeded", reason));
+                    break;
+                }
+                forced_attempted = true;
+                if let Err(err) = gw.apply_turn_event(
+                    &persona_id,
+                    &session_id,
+                    TurnEvent::StartCompaction {
+                        kind: "forced".to_string(),
+                    },
+                ) {
+                    final_result = Err(TurnError::new("state_error", err.message));
+                    break;
+                }
+                let pre_tokens = input_tokens.min(u32::MAX as u64) as u32;
+                if let Err(err) = gw.mark_compaction_scheduled(
+                    &persona_id,
+                    &session_id,
+                    "forced",
+                    "hard_budget",
+                    Some(pre_tokens),
+                ) {
+                    final_result = Err(TurnError::new("compaction_failed", err.message));
+                    break;
+                }
+                match execute_compaction_transaction(
+                    &gw,
+                    &persona_id,
+                    &session_id,
+                    "forced",
+                    "hard_budget",
+                    Some(pre_tokens),
+                )
+                .await
+                {
+                    Ok(_result) => {
+                        let _ = gw.apply_turn_event(
+                            &persona_id,
+                            &session_id,
+                            TurnEvent::CompactionCompleted,
+                        );
+                        // Retry Preparing against the compacted canonical
+                        // context with the same turn record/queue entry.
+                        continue;
+                    }
+                    Err(err) => {
+                        let _ = gw.apply_turn_event(
+                            &persona_id,
+                            &session_id,
+                            TurnEvent::CompactionFailed {
+                                reason: format!("forced compaction failed: {err}"),
+                            },
+                        );
+                        let _ = gw.apply_turn_event(&persona_id, &session_id, TurnEvent::Recover);
+                        final_result = Err(TurnError::new(
+                            "compaction_failed",
+                            format!("forced compaction failed: {err}"),
+                        ));
+                        break;
+                    }
+                }
             }
             Err(AttemptFailure::CacheBeforeCommit { error, reason }) => {
                 if let Err(err) = gw.apply_turn_event(
@@ -2288,6 +2396,7 @@ async fn run_turn(
                         );
                         let _ = gw.apply_turn_event(&persona_id, &session_id, TurnEvent::Rebuilt);
                         if attempt < 2 {
+                            attempt += 1;
                             let _ = gw.apply_turn_event(
                                 &persona_id,
                                 &session_id,
@@ -2424,6 +2533,58 @@ async fn finalize_turn_success(
     );
     if let Some(pending) = pending_switch {
         gw.apply_pending_switch(persona_id, session_id, pending);
+        gw.advance_session(persona_id, session_id);
+        return;
+    }
+    if let Some(soft) = &success.soft_compaction {
+        match gw.start_cooperative_compaction(
+            persona_id,
+            session_id,
+            &soft.trigger,
+            Some(soft.tokens),
+        ) {
+            Ok(true) => {
+                emit_local_log(
+                    gw,
+                    LogLevel::Info,
+                    "context",
+                    "context.compaction.scheduled",
+                    persona_id,
+                    session_id,
+                    vec![
+                        ("kind", json!("cooperative")),
+                        ("trigger", json!(soft.trigger)),
+                        ("tokens", json!(soft.tokens)),
+                    ],
+                );
+                return;
+            }
+            Ok(false) => {
+                emit_local_log(
+                    gw,
+                    LogLevel::Info,
+                    "context",
+                    "context.compaction.skipped",
+                    persona_id,
+                    session_id,
+                    vec![
+                        ("trigger", json!(soft.trigger)),
+                        ("reason", json!("session busy or pending barge-in/switch")),
+                    ],
+                );
+            }
+            Err(err) => {
+                emit_local_log(
+                    gw,
+                    LogLevel::Warn,
+                    "context",
+                    "context.compaction.schedule_failed",
+                    persona_id,
+                    session_id,
+                    vec![("error", json!(err.message))],
+                );
+            }
+        }
     }
     gw.advance_session(persona_id, session_id);
 }
@@ -3686,6 +3847,73 @@ async fn execute_turn_attempt(
     if cancel.is_cancelled() {
         return Err(AttemptFailure::Turn(TurnError::cancelled()));
     }
+    let limits = budget_limits(gw);
+    let requested_output = ctx.sampling.max_tokens.map(u64::from);
+    let budget = evaluate_budget(input_tokens, requested_output, &limits);
+    let budget_action = if budget.hard_exceeded {
+        "compact_forced"
+    } else if budget.soft_exceeded {
+        "admit_soft_pending"
+    } else {
+        "admit"
+    };
+    let _ = gw.append_event(
+        persona_id,
+        session_id,
+        "context.budget",
+        json!({
+            "period": "before_turn",
+            "turn_id": turn_id,
+            "input_tokens": input_tokens,
+            "output_budget": budget.output_budget,
+            "requested_output_tokens": requested_output,
+            "max_tokens": budget.max_tokens,
+            "soft_threshold_tokens": budget.soft_threshold_tokens,
+            "hard_threshold_tokens": budget.hard_threshold_tokens,
+            "output_headroom_tokens": limits.output_headroom_tokens,
+            "effective_hard_tokens": budget.effective_hard_tokens,
+            "soft_exceeded": budget.soft_exceeded,
+            "hard_exceeded": budget.hard_exceeded,
+            "hard_reason": budget.hard_reason,
+            "action": budget_action,
+        }),
+    );
+    emit_local_log(
+        gw,
+        LogLevel::Info,
+        "context",
+        "context.budget",
+        persona_id,
+        session_id,
+        vec![
+            ("period", json!("before_turn")),
+            ("turn_id", json!(turn_id)),
+            ("input_tokens", json!(input_tokens)),
+            ("output_budget", json!(budget.output_budget)),
+            ("soft_threshold_tokens", json!(budget.soft_threshold_tokens)),
+            ("hard_threshold_tokens", json!(budget.hard_threshold_tokens)),
+            ("soft_exceeded", json!(budget.soft_exceeded)),
+            ("hard_exceeded", json!(budget.hard_exceeded)),
+            ("action", json!(budget_action)),
+        ],
+    );
+    if budget.hard_exceeded {
+        let reason = match budget.hard_reason {
+            Some(crate::core::HardBudgetReason::HardThreshold) => format!(
+                "input_tokens {input_tokens} reached hard threshold {}",
+                limits.hard_threshold_tokens
+            ),
+            Some(crate::core::HardBudgetReason::OutputHeadroom) => format!(
+                "input_tokens {input_tokens} + output budget {} exceeds max_tokens {}",
+                budget.output_budget, limits.max_tokens
+            ),
+            None => "hard context budget exceeded".to_string(),
+        };
+        return Err(AttemptFailure::NeedForcedCompaction {
+            input_tokens,
+            reason,
+        });
+    }
     if let Err(err) = gw.apply_turn_event(
         persona_id,
         session_id,
@@ -4324,10 +4552,15 @@ async fn execute_turn_attempt(
                 return Err(AttemptFailure::Turn(TurnError::new("state_error", err.message)));
             }
             metadata.insert("context_extension".to_string(), json!("acknowledged"));
-            Ok(AttemptSuccess {
-                context_rev: context_revision.context_rev,
+            Ok(complete_attempt_with_budget(
+                gw,
+                persona_id,
+                session_id,
+                turn_id,
+                context_revision.context_rev,
                 metadata,
-            })
+            )
+            .await)
         }
         Err(extension_error) => {
             emit_local_log(
@@ -4403,10 +4636,15 @@ async fn execute_turn_attempt(
                         return Err(AttemptFailure::Turn(TurnError::new("state_error", err.message)));
                     }
                     metadata.insert("context_extension".to_string(), json!("rebuilt"));
-                    Ok(AttemptSuccess {
-                        context_rev: context_revision.context_rev,
+                    Ok(complete_attempt_with_budget(
+                        gw,
+                        persona_id,
+                        session_id,
+                        turn_id,
+                        context_revision.context_rev,
                         metadata,
-                    })
+                    )
+                    .await)
                 }
                 Err(rebuild_error) => {
                     let _ = gw.append_event(
@@ -4442,10 +4680,15 @@ async fn execute_turn_attempt(
                     let _ = gw.apply_turn_event(persona_id, session_id, TurnEvent::Recover);
                     metadata.insert("context_extension".to_string(), json!("rebuild_failed"));
                     metadata.insert("context_rebuild_error".to_string(), json!(rebuild_error));
-                    Ok(AttemptSuccess {
-                        context_rev: context_revision.context_rev,
+                    Ok(complete_attempt_with_budget(
+                        gw,
+                        persona_id,
+                        session_id,
+                        turn_id,
+                        context_revision.context_rev,
                         metadata,
-                    })
+                    )
+                    .await)
                 }
             }
         }
@@ -4583,32 +4826,51 @@ async fn run_ack_request(
     }
 }
 
-fn canonical_ack_request(
+fn ack_request_for_records(
     gw: &Arc<Gateway>,
     store: &PersonaStore,
     session_id: &str,
+    records: &[HistoryRecord],
     context_rev: u64,
 ) -> Result<ChatRequest, String> {
     let session = store.get_session(session_id).map_err(|e| e.to_string())?;
     let system_text = read_session_text_file(store, &session.system_path).map_err(|e| e.to_string())?;
-    let history = store.read_history(session_id).map_err(|e| e.to_string())?;
     let ephemeral = EphemeralTurnContext {
         include_line_discipline: false,
         ..Default::default()
     };
     let mut messages = CanonicalHistoryRenderer::render_messages(
         &system_text,
-        &history,
+        records,
         &ephemeral,
         None,
     )
     .map_err(|e| e.to_string())?;
     messages.push(ChatMessage::developer(EXTENSION_INSTRUCTION));
+    // Loom's chat validation requires a user query in the conversation
+    // (compacted contexts contain only a context blob; bootstrap/fork seeds
+    // may also have no committed user turn yet). Add an ephemeral user ack
+    // prompt in that case; it is never persisted in canonical history.
+    if !messages.iter().any(|m| m.role == crate::loom::ChatRole::User) {
+        messages.push(ChatMessage::user(
+            "Acknowledge the context above by responding with only <context-ack/> and nothing user-visible.",
+        ));
+    }
     let mut request = ChatRequest::new("chat", messages);
     request.sampling = sampling_from_config(&gw.config, "chat");
     let _route = gw.cache.prepare_request(session_id, context_rev, &mut request);
     request.checkpoint = None;
     Ok(request)
+}
+
+fn canonical_ack_request(
+    gw: &Arc<Gateway>,
+    store: &PersonaStore,
+    session_id: &str,
+    context_rev: u64,
+) -> Result<ChatRequest, String> {
+    let history = store.read_history(session_id).map_err(|e| e.to_string())?;
+    ack_request_for_records(gw, store, session_id, &history, context_rev)
 }
 
 async fn run_extension_ack(
@@ -4649,4 +4911,1066 @@ async fn rebuild_context(
         .map_err(|e| format!("{}: {e}", e.kind()))?;
     drain_cache_events(gw, persona_id, session_id);
     Ok(pin)
+}
+
+
+fn budget_limits(gw: &Gateway) -> BudgetLimits {
+    let context = &gw.config.context;
+    BudgetLimits {
+        max_tokens: context.max_tokens as u64,
+        soft_threshold_tokens: context.soft_threshold_tokens() as u64,
+        hard_threshold_tokens: context.hard_threshold_tokens() as u64,
+        output_headroom_tokens: context.output_headroom_tokens as u64,
+    }
+}
+
+fn compaction_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "compaction.commit".to_string(),
+        description: "Persist the single compacted context summary blob for this session. Call exactly once with the complete summary_text and no user-visible prose.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "summary_text": {"type": "string", "description": "Complete durable summary of the conversation and profile facts"}
+            },
+            "required": ["summary_text"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+async fn canonical_tokens_for_records(
+    gw: &Gateway,
+    store: &PersonaStore,
+    persona_id: &str,
+    session_id: &str,
+    records: &[HistoryRecord],
+) -> Result<u64, String> {
+    let session = store.get_session(session_id).map_err(|e| e.to_string())?;
+    let system_text =
+        read_session_text_file(store, &session.system_path).map_err(|e| e.to_string())?;
+    let turn_suffix =
+        read_session_text_file(store, &session.turn_suffix_path).map_err(|e| e.to_string())?;
+    let persona_defaults = inspect_persona(&gw.paths, persona_id)
+        .map(|info| info.defaults)
+        .unwrap_or(Value::Null);
+    let signal = load_turn_signal(&persona_defaults, &session.metadata);
+    let tools = tool_specs(signal.allowed_tools.as_deref());
+    let sampling = sampling_from_config(&gw.config, "chat");
+    let ephemeral = EphemeralTurnContext {
+        turn_suffix,
+        turn_signal: Some(signal),
+        include_line_discipline: true,
+    };
+    let mut request = CanonicalHistoryRenderer::render_request(
+        "chat",
+        &system_text,
+        records,
+        &ephemeral,
+        None,
+        tools,
+        sampling,
+    )
+    .map_err(|e| e.to_string())?;
+    // Loom's chat validation requires at least one user query; compacted-only
+    // histories get a minimal placeholder user segment for the exact count.
+    if !request
+        .messages
+        .iter()
+        .any(|m| m.role == crate::loom::ChatRole::User)
+    {
+        request.messages.push(ChatMessage::user("."));
+    }
+    gw.backend
+        .count_chat_input(ChatCountRequest::from(&request))
+        .await
+        .map_err(|e| format!("{}: {e}", e.kind()))
+}
+
+async fn canonical_context_tokens(
+    gw: &Gateway,
+    store: &PersonaStore,
+    persona_id: &str,
+    session_id: &str,
+) -> Result<u64, String> {
+    let history = store.read_history(session_id).map_err(|e| e.to_string())?;
+    canonical_tokens_for_records(gw, store, persona_id, session_id, &history).await
+}
+
+async fn complete_attempt_with_budget(
+    gw: &Arc<Gateway>,
+    persona_id: &str,
+    session_id: &str,
+    turn_id: &str,
+    context_rev: u64,
+    mut metadata: Map<String, Value>,
+) -> AttemptSuccess {
+    let limits = budget_limits(gw);
+    let mut soft_compaction = None;
+    if let Ok(store) = gw.store_arc(persona_id) {
+        match canonical_context_tokens(gw, &store, persona_id, session_id).await {
+            Ok(tokens) => {
+                let budget = evaluate_budget(tokens, None, &limits);
+                let soft_trigger = if budget.hard_exceeded {
+                    "post_turn_hard"
+                } else {
+                    "soft_threshold"
+                };
+                let action = if budget.soft_exceeded {
+                    "schedule_cooperative"
+                } else {
+                    "none"
+                };
+                let _ = gw.append_event(
+                    persona_id,
+                    session_id,
+                    "context.budget",
+                    json!({
+                        "period": "after_commit",
+                        "turn_id": turn_id,
+                        "input_tokens": tokens,
+                        "canonical_tokens": tokens,
+                        "output_budget": budget.output_budget,
+                        "max_tokens": budget.max_tokens,
+                        "soft_threshold_tokens": budget.soft_threshold_tokens,
+                        "hard_threshold_tokens": budget.hard_threshold_tokens,
+                        "output_headroom_tokens": limits.output_headroom_tokens,
+                        "effective_hard_tokens": budget.effective_hard_tokens,
+                        "soft_exceeded": budget.soft_exceeded,
+                        "hard_exceeded": budget.hard_exceeded,
+                        "hard_reason": budget.hard_reason,
+                        "action": action,
+                    }),
+                );
+                emit_local_log(
+                    gw,
+                    LogLevel::Info,
+                    "context",
+                    "context.budget",
+                    persona_id,
+                    session_id,
+                    vec![
+                        ("period", json!("after_commit")),
+                        ("turn_id", json!(turn_id)),
+                        ("canonical_tokens", json!(tokens)),
+                        ("soft_threshold_tokens", json!(budget.soft_threshold_tokens)),
+                        ("hard_threshold_tokens", json!(budget.hard_threshold_tokens)),
+                        ("soft_exceeded", json!(budget.soft_exceeded)),
+                        ("hard_exceeded", json!(budget.hard_exceeded)),
+                        ("action", json!(action)),
+                    ],
+                );
+                metadata.insert("canonical_tokens".to_string(), json!(tokens));
+                let cache_ready = !matches!(
+                    gw.cache.state(session_id).map(|s| s.status),
+                    Some(crate::loom::CacheStatus::RebuildingContext { .. })
+                );
+                if budget.soft_exceeded && cache_ready {
+                    soft_compaction = Some(SoftCompactionTrigger {
+                        trigger: soft_trigger.to_string(),
+                        tokens: tokens.min(u32::MAX as u64) as u32,
+                    });
+                }
+            }
+            Err(err) => {
+                emit_local_log(
+                    gw,
+                    LogLevel::Warn,
+                    "context",
+                    "context.budget_count_failed",
+                    persona_id,
+                    session_id,
+                    vec![("turn_id", json!(turn_id)), ("error", json!(err))],
+                );
+            }
+        }
+    }
+    AttemptSuccess {
+        context_rev,
+        metadata,
+        soft_compaction,
+    }
+}
+
+fn build_compaction_request(
+    gw: &Arc<Gateway>,
+    store: &PersonaStore,
+    session_id: &str,
+    system_text: &str,
+    history: &[HistoryRecord],
+    current_rev: u64,
+) -> Result<ChatRequest, String> {
+    let ephemeral = EphemeralTurnContext {
+        include_line_discipline: false,
+        ..Default::default()
+    };
+    let mut messages = CanonicalHistoryRenderer::render_messages(
+        system_text,
+        history,
+        &ephemeral,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    messages.push(ChatMessage::developer(COMPACTION_INSTRUCTION));
+    let mut sampling = sampling_from_config(&gw.config, "chat");
+    sampling.enable_thinking = Some(false);
+    let mut request = ChatRequest {
+        alias: "chat".to_string(),
+        messages,
+        tools: vec![compaction_tool_spec()],
+        sampling,
+        session_key: None,
+        checkpoint: None,
+    };
+    let _ = store;
+    let _route = gw.cache.prepare_request(session_id, current_rev, &mut request);
+    request.checkpoint = None;
+    Ok(request)
+}
+
+struct CompactionModelOutput {
+    summary_text: String,
+    usage: Value,
+    timings: Value,
+    model_stats: Value,
+}
+
+async fn request_compaction_summary(
+    gw: &Arc<Gateway>,
+    request: ChatRequest,
+) -> Result<CompactionModelOutput, String> {
+    let deadline = tokio::time::Instant::now() + gw.options.turn_timeout;
+    let stream_res = tokio::time::timeout_at(
+        deadline,
+        gw.backend.chat_stream(request, CancelToken::new()),
+    )
+    .await;
+    let mut stream = match stream_res {
+        Err(_) => return Err("compaction model request timed out".to_string()),
+        Ok(Err(err)) => return Err(format!("{}: {err}", err.kind())),
+        Ok(Ok(stream)) => stream,
+    };
+    let mut tool_calls: Vec<LoomToolCall> = Vec::new();
+    let mut usage = TokenUsage::default();
+    let mut timings = Value::Null;
+    let mut finished = false;
+    let mut reasoning_chars = 0usize;
+    let mut text_chars = 0usize;
+    let mut control_count = 0usize;
+    loop {
+        let item = match tokio::time::timeout_at(deadline, stream.recv()).await {
+            Err(_) => return Err("compaction model stream timed out".to_string()),
+            Ok(item) => item,
+        };
+        match item {
+            None => break,
+            Some(Err(err)) => return Err(format!("{}: {err}", err.kind())),
+            Some(Ok(event)) => match event {
+                ChatStreamEvent::ResponseStarted { .. } => {}
+                ChatStreamEvent::ReasoningDelta { text } => reasoning_chars += text.chars().count(),
+                ChatStreamEvent::FreeTextDelta { text } => text_chars += text.chars().count(),
+                ChatStreamEvent::Control(_) => control_count += 1,
+                ChatStreamEvent::ToolCalls { calls } => tool_calls.extend(calls),
+                ChatStreamEvent::Usage {
+                    usage: u,
+                    timings: t,
+                } => {
+                    usage.prompt_tokens += u.prompt_tokens;
+                    usage.completion_tokens += u.completion_tokens;
+                    usage.total_tokens += u.total_tokens;
+                    usage.cached_tokens += u.cached_tokens;
+                    timings = serde_json::to_value(&t).unwrap_or(Value::Null);
+                }
+                ChatStreamEvent::Finished { .. } => finished = true,
+                ChatStreamEvent::Error { error } => {
+                    return Err(format!("{}: {error}", error.kind()));
+                }
+                ChatStreamEvent::Cancelled => return Err("compaction model cancelled".to_string()),
+            },
+        }
+    }
+    if !finished {
+        return Err("compaction stream ended without finish event".to_string());
+    }
+    if tool_calls.len() != 1 {
+        return Err(format!(
+            "compaction turn requires exactly one compaction.commit tool call, got {}",
+            tool_calls.len()
+        ));
+    }
+    let call = &tool_calls[0];
+    if call.function.name != "compaction.commit" {
+        return Err(format!(
+            "unexpected tool {:?} in compaction turn",
+            call.function.name
+        ));
+    }
+    let args: Value = serde_json::from_str(&call.function.arguments)
+        .map_err(|e| format!("invalid compaction.commit arguments: {e}"))?;
+    let obj = args
+        .as_object()
+        .ok_or_else(|| "compaction.commit arguments must be a JSON object".to_string())?;
+    if obj.keys().any(|key| key != "summary_text") {
+        return Err("compaction.commit accepts only summary_text".to_string());
+    }
+    let summary = obj
+        .get("summary_text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "compaction.commit requires summary_text string".to_string())?;
+    let summary = summary.trim();
+    if summary.is_empty() {
+        return Err("compaction summary_text must not be empty".to_string());
+    }
+    if summary.len() > MAX_COMPACTION_SUMMARY_BYTES {
+        return Err(format!(
+            "compaction summary_text exceeds {MAX_COMPACTION_SUMMARY_BYTES} bytes"
+        ));
+    }
+    Ok(CompactionModelOutput {
+        summary_text: summary.to_string(),
+        usage: serde_json::to_value(&usage).unwrap_or(Value::Null),
+        timings,
+        model_stats: json!({
+            "reasoning_chars": reasoning_chars,
+            "text_chars": text_chars,
+            "control_count": control_count,
+        }),
+    })
+}
+
+async fn compaction_transaction_inner(
+    gw: &Arc<Gateway>,
+    persona_id: &str,
+    session_id: &str,
+    kind: &str,
+    trigger: &str,
+    pre_tokens: Option<u32>,
+) -> Result<CompactionResult, String> {
+    let store = gw.store_arc(persona_id).map_err(|e| e.message)?;
+    let session_record = store.get_session(session_id).map_err(|e| e.to_string())?;
+    let current_rev = session_record.context_rev;
+    let history = store.read_history(session_id).map_err(|e| e.to_string())?;
+    let system_text = read_session_text_file(&store, &session_record.system_path)
+        .map_err(|e| e.to_string())?;
+    let _ = gw.append_event(
+        persona_id,
+        session_id,
+        "context.compaction.started",
+        json!({
+            "kind": kind,
+            "trigger": trigger,
+            "pre_tokens": pre_tokens,
+            "context_rev": current_rev,
+        }),
+    );
+    emit_local_log(
+        gw,
+        LogLevel::Info,
+        "context",
+        "context.compaction.started",
+        persona_id,
+        session_id,
+        vec![
+            ("kind", json!(kind)),
+            ("trigger", json!(trigger)),
+            ("pre_tokens", json!(pre_tokens)),
+            ("context_rev", json!(current_rev)),
+        ],
+    );
+    let request = build_compaction_request(
+        gw,
+        &store,
+        session_id,
+        &system_text,
+        &history,
+        current_rev,
+    )?;
+    let model = request_compaction_summary(gw, request).await?;
+    let summary_text = model.summary_text;
+    let summary_chars = summary_text.chars().count();
+    let summary_blob_bytes = summary_text.len();
+    let mut record_meta = Map::new();
+    record_meta.insert("kind".to_string(), json!(kind));
+    record_meta.insert("trigger".to_string(), json!(trigger));
+    record_meta.insert("pre_tokens".to_string(), json!(pre_tokens));
+    record_meta.insert("summary_chars".to_string(), json!(summary_chars));
+    record_meta.insert("summary_blob_bytes".to_string(), json!(summary_blob_bytes));
+    record_meta.insert("archived_from_rev".to_string(), json!(current_rev));
+    let candidate_records = vec![HistoryRecord::compaction(summary_text.clone(), record_meta)];
+    // Verify the model can process the candidate compacted canonical context
+    // with the control-only <context-ack/> before replacing history.jsonl.
+    let candidate_ack = ack_request_for_records(
+        gw,
+        &store,
+        session_id,
+        &candidate_records,
+        current_rev,
+    )?;
+    run_ack_request(gw, candidate_ack, gw.options.extension_timeout)
+        .await
+        .map_err(|e| format!("compaction context ack failed: {e}"))?;
+    let post_tokens = canonical_tokens_for_records(
+        gw,
+        &store,
+        persona_id,
+        session_id,
+        &candidate_records,
+    )
+    .await
+    .ok();
+    let post_tokens_u32 = post_tokens.map(|t| t.min(u32::MAX as u64) as u32);
+    let next_rev = current_rev.saturating_add(1);
+    let checkpoint = checkpoint_name(session_id, next_rev);
+    let mut commit_meta = Map::new();
+    commit_meta.insert("kind".to_string(), json!(kind));
+    commit_meta.insert("trigger".to_string(), json!(trigger));
+    commit_meta.insert("pre_tokens".to_string(), json!(pre_tokens));
+    commit_meta.insert("post_tokens".to_string(), json!(post_tokens_u32));
+    commit_meta.insert("summary_chars".to_string(), json!(summary_chars));
+    commit_meta.insert("summary_blob_bytes".to_string(), json!(summary_blob_bytes));
+    commit_meta.insert("archived_from_rev".to_string(), json!(current_rev));
+    let revision = store
+        .commit_context_rev(CommitContextRequest {
+            session_id: session_id.to_string(),
+            kind: ContextRevisionKind::Compaction,
+            records: candidate_records,
+            token_count: post_tokens_u32,
+            loom_checkpoint: Some(checkpoint.clone()),
+            metadata: commit_meta,
+        })
+        .map_err(|e| format!("compaction context commit failed: {e}"))?;
+    if let Ok(mut inner) = gw.lock_inner() {
+        let _ = gw.publish_locked(&mut inner, persona_id, session_id);
+    }
+    let archive_path = if current_rev > 0 {
+        let path = gw.paths.session_archive_path(persona_id, session_id, current_rev);
+        if path.exists() {
+            Some(format!(
+                "sessions/{session_id}/history-archive/{current_rev}.jsonl"
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut cache_rebuilt = false;
+    let mut cache_error = None;
+    let mut pin_position = None;
+    let mut pinned_checkpoint = checkpoint.clone();
+    match gw.cache.pin_after_commit(session_id, revision.context_rev).await {
+        Ok(pin) => {
+            pin_position = pin.position;
+            pinned_checkpoint = pin.checkpoint.clone();
+            drain_cache_events(gw, persona_id, session_id);
+            let _ = gw.append_event(
+                persona_id,
+                session_id,
+                "checkpoint.pinned",
+                json!({
+                    "context_rev": revision.context_rev,
+                    "checkpoint": pin.checkpoint,
+                    "position": pin.position,
+                    "compaction": true,
+                }),
+            );
+        }
+        Err(pin_err) => {
+            drain_cache_events(gw, persona_id, session_id);
+            let reason = format!(
+                "compaction checkpoint pin failed: {}: {pin_err}",
+                pin_err.kind()
+            );
+            emit_local_log(
+                gw,
+                LogLevel::Warn,
+                "context",
+                "context.rebuilding",
+                persona_id,
+                session_id,
+                vec![
+                    ("context_rev", json!(revision.context_rev)),
+                    ("reason", json!(reason)),
+                ],
+            );
+            let _ = gw.append_event(
+                persona_id,
+                session_id,
+                "context.rebuilding",
+                json!({
+                    "context_rev": revision.context_rev,
+                    "reason": reason,
+                    "kind": kind,
+                    "trigger": trigger,
+                }),
+            );
+            match rebuild_context(
+                gw,
+                persona_id,
+                session_id,
+                kind,
+                revision.context_rev,
+                &reason,
+            )
+            .await
+            {
+                Ok(pin) => {
+                    cache_rebuilt = true;
+                    pin_position = pin.position;
+                    pinned_checkpoint = pin.checkpoint.clone();
+                    let _ = gw.append_event(
+                        persona_id,
+                        session_id,
+                        "context.rebuilt",
+                        json!({
+                            "context_rev": pin.context_rev,
+                            "checkpoint": pin.checkpoint,
+                            "position": pin.position,
+                        }),
+                    );
+                    let _ = gw.append_event(
+                        persona_id,
+                        session_id,
+                        "checkpoint.pinned",
+                        json!({
+                            "context_rev": pin.context_rev,
+                            "checkpoint": pin.checkpoint,
+                            "position": pin.position,
+                            "compaction": true,
+                        }),
+                    );
+                }
+                Err(rebuild_error) => {
+                    cache_error = Some(rebuild_error.clone());
+                    let _ = gw.append_event(
+                        persona_id,
+                        session_id,
+                        "context.rebuild_failed",
+                        json!({
+                            "context_rev": revision.context_rev,
+                            "error": rebuild_error,
+                        }),
+                    );
+                    let _ = gw.append_event(
+                        persona_id,
+                        session_id,
+                        "error",
+                        json!({
+                            "source": "compaction_cache",
+                            "code": "context_rebuild_failed",
+                            "message": rebuild_error,
+                        }),
+                    );
+                    emit_local_log(
+                        gw,
+                        LogLevel::Error,
+                        "context",
+                        "context.rebuild_failed",
+                        persona_id,
+                        session_id,
+                        vec![
+                            ("context_rev", json!(revision.context_rev)),
+                            ("error", json!(rebuild_error)),
+                        ],
+                    );
+                }
+            }
+        }
+    }
+    Ok(CompactionResult {
+        context_rev: revision.context_rev,
+        kind: kind.to_string(),
+        trigger: trigger.to_string(),
+        pre_tokens,
+        post_tokens: post_tokens_u32,
+        summary_chars,
+        summary_blob_bytes,
+        archive_path,
+        snapshot_path: revision.snapshot_path,
+        checkpoint: pinned_checkpoint,
+        pin_position,
+        cache_rebuilt,
+        cache_error,
+        model_usage: model.usage,
+        model_timings: model.timings,
+        model_stats: model.model_stats,
+    })
+}
+
+fn update_compaction_stats(
+    gw: &Arc<Gateway>,
+    persona_id: &str,
+    session_id: &str,
+    kind: &str,
+    trigger: &str,
+    pre_tokens: Option<u32>,
+    result: &Result<CompactionResult, String>,
+) -> Value {
+    let Ok(mut inner) = gw.lock_inner() else {
+        return Value::Null;
+    };
+    let mut last_entry: Option<Value> = None;
+    match result {
+        Ok(res) => {
+            inner.compaction_stats.committed += 1;
+            last_entry = Some(json!({
+                "active": false,
+                "kind": kind,
+                "trigger": trigger,
+                "status": "committed",
+                "context_rev": res.context_rev,
+                "pre_tokens": res.pre_tokens,
+                "post_tokens": res.post_tokens,
+                "summary_chars": res.summary_chars,
+                "summary_blob_bytes": res.summary_blob_bytes,
+                "cache_rebuilt": res.cache_rebuilt,
+                "cache_error": res.cache_error,
+                "timestamp": now_rfc3339(),
+            }));
+        }
+        Err(err) => {
+            inner.compaction_stats.failed += 1;
+            last_entry = Some(json!({
+                "active": false,
+                "kind": kind,
+                "trigger": trigger,
+                "status": "failed",
+                "error": err,
+                "pre_tokens": pre_tokens,
+                "timestamp": now_rfc3339(),
+            }));
+        }
+    }
+    if let Some(entry) = &last_entry {
+        inner.compaction_stats.last = Some(entry.clone());
+    }
+    let runtime = gw.runtime_mut(&mut inner, persona_id, session_id);
+    runtime.compaction_active = None;
+    if matches!(result, Ok(_)) {
+        runtime.last_compaction = last_entry;
+    }
+    let stats_json = serde_json::to_value(&inner.compaction_stats).unwrap_or(Value::Null);
+    let _ = gw.publish_locked(&mut inner, persona_id, session_id);
+    stats_json
+}
+
+async fn execute_compaction_transaction(
+    gw: &Arc<Gateway>,
+    persona_id: &str,
+    session_id: &str,
+    kind: &str,
+    trigger: &str,
+    pre_tokens: Option<u32>,
+) -> Result<CompactionResult, String> {
+    let result = compaction_transaction_inner(gw, persona_id, session_id, kind, trigger, pre_tokens).await;
+    let stats_json = update_compaction_stats(
+        gw,
+        persona_id,
+        session_id,
+        kind,
+        trigger,
+        pre_tokens,
+        &result,
+    );
+    match &result {
+        Ok(res) => {
+            let _ = gw.append_event(
+                persona_id,
+                session_id,
+                "context.compaction.committed",
+                json!({
+                    "context_rev": res.context_rev,
+                    "kind": res.kind,
+                    "trigger": res.trigger,
+                    "pre_tokens": res.pre_tokens,
+                    "post_tokens": res.post_tokens,
+                    "summary_chars": res.summary_chars,
+                    "summary_blob_bytes": res.summary_blob_bytes,
+                    "archive_path": res.archive_path,
+                    "snapshot_path": res.snapshot_path,
+                    "checkpoint": res.checkpoint,
+                    "pin_position": res.pin_position,
+                    "cache_rebuilt": res.cache_rebuilt,
+                    "cache_error": res.cache_error,
+                    "model_usage": res.model_usage,
+                    "model_timings": res.model_timings,
+                    "model_stats": res.model_stats,
+                    "stats": stats_json,
+                }),
+            );
+            emit_local_log(
+                gw,
+                LogLevel::Info,
+                "context",
+                "context.compaction.committed",
+                persona_id,
+                session_id,
+                vec![
+                    ("kind", json!(res.kind)),
+                    ("trigger", json!(res.trigger)),
+                    ("context_rev", json!(res.context_rev)),
+                    ("pre_tokens", json!(res.pre_tokens)),
+                    ("post_tokens", json!(res.post_tokens)),
+                    ("summary_chars", json!(res.summary_chars)),
+                    ("summary_blob_bytes", json!(res.summary_blob_bytes)),
+                    ("cache_rebuilt", json!(res.cache_rebuilt)),
+                    ("cache_error", json!(res.cache_error)),
+                    ("stats", stats_json.clone()),
+                ],
+            );
+        }
+        Err(err) => {
+            let _ = gw.append_event(
+                persona_id,
+                session_id,
+                "context.compaction.failed",
+                json!({
+                    "kind": kind,
+                    "trigger": trigger,
+                    "pre_tokens": pre_tokens,
+                    "reason": err,
+                    "stats": stats_json,
+                }),
+            );
+            let _ = gw.append_event(
+                persona_id,
+                session_id,
+                "error",
+                json!({
+                    "source": "compaction",
+                    "code": "compaction_failed",
+                    "message": err,
+                    "kind": kind,
+                    "trigger": trigger,
+                }),
+            );
+            emit_local_log(
+                gw,
+                LogLevel::Error,
+                "context",
+                "context.compaction.failed",
+                persona_id,
+                session_id,
+                vec![
+                    ("kind", json!(kind)),
+                    ("trigger", json!(trigger)),
+                    ("error", json!(err)),
+                    ("stats", stats_json),
+                ],
+            );
+        }
+    }
+    result
+}
+
+impl Gateway {
+    fn mark_compaction_scheduled_locked(
+        &self,
+        inner: &mut GatewayInner,
+        store: &PersonaStore,
+        persona_id: &str,
+        session_id: &str,
+        kind: &str,
+        trigger: &str,
+        pre_tokens: Option<u32>,
+    ) -> Result<Value, crate::protocol::wire::ProtocolError> {
+        let started_at = now_rfc3339();
+        let session_record = store.get_session(session_id).map_err(store_proto_err)?;
+        {
+            let runtime = self.runtime_mut(inner, persona_id, session_id);
+            runtime.compaction_active = Some(CompactionActive {
+                kind: kind.to_string(),
+                trigger: trigger.to_string(),
+                stage: "scheduled".to_string(),
+                started_at: started_at.clone(),
+                pre_tokens,
+            });
+        }
+        {
+            if kind == "forced" {
+                inner.compaction_stats.forced_started += 1;
+            } else {
+                inner.compaction_stats.cooperative_started += 1;
+            }
+            if kind == "forced" && trigger == "hard_budget" {
+                inner.compaction_stats.emergency_compactions += 1;
+            }
+        }
+        let context = &self.config.context;
+        store
+            .append_session_event(
+                session_id,
+                "context.compaction.scheduled",
+                json!({
+                    "kind": kind,
+                    "trigger": trigger,
+                    "pre_tokens": pre_tokens,
+                    "context_rev": session_record.context_rev,
+                    "max_tokens": context.max_tokens,
+                    "soft_threshold_tokens": context.soft_threshold_tokens(),
+                    "hard_threshold_tokens": context.hard_threshold_tokens(),
+                    "output_headroom_tokens": context.output_headroom_tokens,
+                    "started_at": started_at,
+                }),
+            )
+            .map_err(store_proto_err)?;
+        self.publish_locked(inner, persona_id, session_id)?;
+        Ok(json!({
+            "active": true,
+            "kind": kind,
+            "trigger": trigger,
+            "stage": "scheduled",
+            "started_at": started_at,
+            "pre_tokens": pre_tokens,
+        }))
+    }
+
+    pub(crate) fn mark_compaction_scheduled(
+        self: &Arc<Self>,
+        persona_id: &str,
+        session_id: &str,
+        kind: &str,
+        trigger: &str,
+        pre_tokens: Option<u32>,
+    ) -> Result<Value, crate::protocol::wire::ProtocolError> {
+        let mut inner = self.lock_inner()?;
+        let store = self.open_store_locked(&mut inner, persona_id)?;
+        let scheduled = self.mark_compaction_scheduled_locked(
+            &mut inner,
+            &store,
+            persona_id,
+            session_id,
+            kind,
+            trigger,
+            pre_tokens,
+        )?;
+        drop(inner);
+        emit_local_log(
+            self,
+            LogLevel::Info,
+            "context",
+            "context.compaction.scheduled",
+            persona_id,
+            session_id,
+            vec![
+                ("kind", json!(kind)),
+                ("trigger", json!(trigger)),
+                ("pre_tokens", json!(pre_tokens)),
+            ],
+        );
+        Ok(scheduled)
+    }
+
+    pub(crate) fn start_cooperative_compaction(
+        self: &Arc<Self>,
+        persona_id: &str,
+        session_id: &str,
+        trigger: &str,
+        pre_tokens: Option<u32>,
+    ) -> Result<bool, crate::protocol::wire::ProtocolError> {
+        let mut inner = self.lock_inner()?;
+        let store = self.open_store_locked(&mut inner, persona_id)?;
+        store.get_session(session_id).map_err(store_proto_err)?;
+        let key = (persona_id.to_string(), session_id.to_string());
+        let (state, active_none, pending_switch, pending_barge, compacting_active) =
+            match inner.sessions.get(&key) {
+                Some(rt) => (
+                    rt.state.clone(),
+                    rt.active_turn.is_none(),
+                    rt.pending_switch.is_some(),
+                    rt.pending_barge_in.is_some(),
+                    rt.compaction_active.is_some(),
+                ),
+                None => (SessionState::Idle, true, false, false, false),
+            };
+        if !state.is_idle()
+            || !active_none
+            || pending_switch
+            || pending_barge
+            || compacting_active
+        {
+            return Ok(false);
+        }
+        let env = TurnMachineEnv {
+            max_tool_steps: self.options.tool_step_cap,
+        };
+        let next = match SessionMachine.step(
+            &state,
+            TurnEvent::StartCompaction {
+                kind: "cooperative".to_string(),
+            },
+            &env,
+        ) {
+            StepResult::Transitioned(t) => t.next,
+            StepResult::Rejected { .. } => return Ok(false),
+        };
+        {
+            let runtime = self.runtime_mut(&mut inner, persona_id, session_id);
+            runtime.state = next;
+        }
+        let _ = self.mark_compaction_scheduled_locked(
+            &mut inner,
+            &store,
+            persona_id,
+            session_id,
+            "cooperative",
+            trigger,
+            pre_tokens,
+        )?;
+        drop(inner);
+        emit_local_log(
+            self,
+            LogLevel::Info,
+            "context",
+            "context.compaction.scheduled",
+            persona_id,
+            session_id,
+            vec![
+                ("kind", json!("cooperative")),
+                ("trigger", json!(trigger)),
+                ("pre_tokens", json!(pre_tokens)),
+            ],
+        );
+        let gw = Arc::clone(self);
+        let persona = persona_id.to_string();
+        let session = session_id.to_string();
+        let trigger = trigger.to_string();
+        tokio::spawn(async move {
+            run_compaction_task(gw, persona, session, "cooperative".to_string(), trigger, pre_tokens)
+                .await;
+        });
+        Ok(true)
+    }
+
+    pub(crate) fn start_admin_compaction(
+        self: &Arc<Self>,
+        persona_id: &str,
+        session_id: &str,
+        mode: Option<&str>,
+    ) -> Result<Value, crate::protocol::wire::ProtocolError> {
+        let kind = match mode.unwrap_or("forced") {
+            "forced" => "forced",
+            "cooperative" => "cooperative",
+            other => {
+                return Err(proto_err(
+                    "invalid_request",
+                    format!("context_compact mode must be cooperative or forced (got {other:?})"),
+                ));
+            }
+        };
+        let mut inner = self.lock_inner()?;
+        let store = self.open_store_locked(&mut inner, persona_id)?;
+        store.get_session(session_id).map_err(store_proto_err)?;
+        let key = (persona_id.to_string(), session_id.to_string());
+        let (state, active_turn, compacting_active, pending_switch, pending_barge) =
+            match inner.sessions.get(&key) {
+                Some(rt) => (
+                    rt.state.clone(),
+                    rt.active_turn.is_some(),
+                    rt.compaction_active.is_some(),
+                    rt.pending_switch.is_some(),
+                    rt.pending_barge_in.is_some(),
+                ),
+                None => (SessionState::Idle, false, false, false, false),
+            };
+        if compacting_active || matches!(state, SessionState::Compacting { .. }) {
+            return Err(proto_err("compacting", "session is already compacting"));
+        }
+        if active_turn || !state.is_idle() || pending_switch || pending_barge {
+            return Err(proto_err(
+                "turn_active",
+                "session has active turn/context work; wait for Idle before triggering compaction",
+            ));
+        }
+        let env = TurnMachineEnv {
+            max_tool_steps: self.options.tool_step_cap,
+        };
+        let next = match SessionMachine.step(
+            &state,
+            TurnEvent::StartCompaction {
+                kind: kind.to_string(),
+            },
+            &env,
+        ) {
+            StepResult::Transitioned(t) => t.next,
+            StepResult::Rejected { reject, .. } => {
+                return Err(proto_err("invalid_state", format!("cannot start compaction: {reject:?}")));
+            }
+        };
+        {
+            let runtime = self.runtime_mut(&mut inner, persona_id, session_id);
+            runtime.state = next;
+        }
+        let scheduled = self.mark_compaction_scheduled_locked(
+            &mut inner,
+            &store,
+            persona_id,
+            session_id,
+            kind,
+            "admin",
+            None,
+        )?;
+        drop(inner);
+        emit_local_log(
+            self,
+            LogLevel::Info,
+            "context",
+            "context.compaction.scheduled",
+            persona_id,
+            session_id,
+            vec![
+                ("kind", json!(kind)),
+                ("trigger", json!("admin")),
+            ],
+        );
+        let gw = Arc::clone(self);
+        let persona = persona_id.to_string();
+        let session = session_id.to_string();
+        let kind_owned = kind.to_string();
+        tokio::spawn(async move {
+            run_compaction_task(gw, persona, session, kind_owned, "admin".to_string(), None).await;
+        });
+        Ok(json!({
+            "started": true,
+            "kind": kind,
+            "trigger": "admin",
+            "compaction": scheduled,
+        }))
+    }
+}
+
+async fn run_compaction_task(
+    gw: Arc<Gateway>,
+    persona_id: String,
+    session_id: String,
+    kind: String,
+    trigger: String,
+    pre_tokens: Option<u32>,
+) {
+    let result = execute_compaction_transaction(
+        &gw,
+        &persona_id,
+        &session_id,
+        &kind,
+        &trigger,
+        pre_tokens,
+    )
+    .await;
+    match result {
+        Ok(_res) => {
+            let r = gw.apply_turn_event(&persona_id, &session_id, TurnEvent::CompactionCompleted);
+        }
+        Err(err) => {
+            let r1 = gw.apply_turn_event(
+                &persona_id,
+                &session_id,
+                TurnEvent::CompactionFailed {
+                    reason: format!("compaction failed: {err}"),
+                },
+            );
+            let r2 = gw.apply_turn_event(&persona_id, &session_id, TurnEvent::Recover);
+            gw.clear_active_turn(&persona_id, &session_id);
+        }
+    }
+    gw.advance_session(&persona_id, &session_id);
 }

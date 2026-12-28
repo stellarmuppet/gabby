@@ -211,6 +211,7 @@ struct FakeState {
     requests: Vec<RecordedRequest>,
     chat_plans: VecDeque<FakeChatResponse>,
     input_tokens: u64,
+    input_tokens_plan: VecDeque<u64>,
     input_tokens_error: Option<(u16, Value)>,
     transcribe_text: String,
     transcribe_timings: Value,
@@ -235,6 +236,7 @@ impl Default for FakeState {
             requests: Vec::new(),
             chat_plans: VecDeque::new(),
             input_tokens: 42,
+            input_tokens_plan: VecDeque::new(),
             input_tokens_error: None,
             transcribe_text: "Recognized speech.".to_string(),
             transcribe_timings: json!({
@@ -325,6 +327,12 @@ impl FakeLoom {
         self.state.lock().unwrap().input_tokens = count;
     }
 
+    /// Queue one-shot input_tokens counts consumed in call order before
+    /// falling back to `set_input_tokens`/default.
+    pub fn push_input_tokens(&self, count: u64) {
+        self.state.lock().unwrap().input_tokens_plan.push_back(count);
+    }
+
     pub fn set_input_tokens_error(&self, status: u16, body: Value) {
         self.state.lock().unwrap().input_tokens_error = Some((status, body));
     }
@@ -380,6 +388,10 @@ impl FakeLoom {
 
     pub fn set_checkpoint_error(&self, status: u16, body: Value) {
         self.state.lock().unwrap().checkpoint_error = Some((status, body));
+    }
+
+    pub fn clear_checkpoint_error(&self) {
+        self.state.lock().unwrap().checkpoint_error = None;
     }
 
     pub fn simulate_restart(&self) {
@@ -717,13 +729,17 @@ fn handle_input_tokens(
     request: &ParsedRequest,
     state: Arc<Mutex<FakeState>>,
 ) -> std::io::Result<()> {
-    let locked = state.lock().unwrap();
+    let mut locked = state.lock().unwrap();
     if let Some((status, body)) = &locked.input_tokens_error {
         let (status, body) = (*status, body.clone());
         drop(locked);
         return write_json(&mut stream, status, &body);
     }
-    let count = locked.input_tokens;
+    let count = if let Some(next) = locked.input_tokens_plan.pop_front() {
+        next
+    } else {
+        locked.input_tokens
+    };
     drop(locked);
     if request.headers.contains_key("x-loom-session")
         || request.headers.contains_key("x-loom-checkpoint")

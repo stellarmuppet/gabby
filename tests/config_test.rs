@@ -169,6 +169,7 @@ fn defaults_match_design() {
     assert_eq!(config.context.max_tokens, 262_144);
     assert_eq!(config.context.soft_threshold_tokens(), 209_715);
     assert_eq!(config.context.hard_threshold_tokens(), 235_929);
+    assert_eq!(config.context.output_headroom_tokens, 32_768);
     assert!(config.aliases.is_empty());
     config.validate().unwrap();
     assert!(matches!(
@@ -250,7 +251,12 @@ fn validation_rejects_bad_values() {
         max_tokens: 0,
         soft_ratio: 0.8,
         hard_ratio: 0.9,
+        output_headroom_tokens: 32768,
     };
+    assert!(config.validate().is_err());
+
+    let mut config = GabbyConfig::default();
+    config.context.output_headroom_tokens = config.context.max_tokens + 1;
     assert!(config.validate().is_err());
 
     let mut config = GabbyConfig::default();

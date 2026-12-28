@@ -198,6 +198,10 @@
     <h2>Context, Checkpoints &amp; Cache</h2>
     <div class="row">
       <button id="refresh-stats">Refresh context stats</button>
+      <select id="compact-mode">
+        <option value="cooperative">compaction: cooperative</option>
+        <option value="forced">compaction: forced</option>
+      </select>
       <button id="compact-trigger">Trigger compaction</button>
       <span id="compaction-status" class="muted"></span>
     </div>

@@ -5,26 +5,24 @@ interaction with a local LLM (`chat` alias via `loom-serve`) and utterance-level
 speech models. It is an owned `stellarmuppet` project, written in Rust as a
 single unified Bazel codebase laid out like a C++ project.
 
-Current status: **M5 barge-in/cancel/switch/fork** done after **M0 foundation**,
-**M1 persona/session store**, **M2 Loom backend + control codec**, **M3
-utturn input/protocol/debug UI shell**, and **M4 turn loop + full debug UI**
-(epic `sw-ec0`, `sw-ec0.1`–`sw-ec0.6`). M4 delivered the `SessionMachine` turn/
-context loop, ephemeral prompt assembly, inner-most control decoding, validated
-canonical outcomes, typed tools + structured tool errors, feedback catalog +
-automatic cues + spoken TTS, independent TTS speech actor with live playback,
-canonical turn commit/snapshots, caller-side `<context-ack/>` extension +
-checkpoint pin/rebuild fallback, `turn_cancel`, and full public-protocol debug
-UI. M5 adds cooperative cancellation scopes (`Cancel`/`Cancelling`, turn +
-durable queued-group cancel, partial/rejected interrupt results, playback
-interrupt, stale-job rejection), `<interrupt>` and `barge_in` (text/existing
-utterance/audio upload with quick ASR; preserved `barge_in` half-turn record
-with explicit pre-commit vs after-commit race, cancel-group cancellation,
-extension/pin/rebuild), finish-turn session switching for model tool and UI
-(persisted pending switch, pure surface `Switching` transaction with atomic
-bind/rollback, connection lock move, observer events, cancel-before-switch),
-fork-at-any-context-rev and context-blob/summary bootstrap wired to protocol/
-CLI/UI, multi-persona attach/switching, and UI controls for interrupt/barge-in/
-pending switch/fork. M6 compaction/budgeting and M7 packaging remain.The design snapshot is `docs/design.md`;
+Current status: **M6 compaction + 256K token budgeting** done after **M0
+foundation**, **M1 persona/session store**, **M2 Loom backend + control codec**,
+**M3 utturn input/protocol/debug UI shell**, **M4 turn loop + full debug UI**,
+and **M5 barge-in/cancel/switch/fork** (epic `sw-ec0`, `sw-ec0.1`–`sw-ec0.7`).
+M6 adds pure budget evaluation against exact Loom `input_tokens` (default 256K
+context: soft 80% 209,715 / hard 90% 235,929, configurable output/tool
+headroom 32,768), before-turn/after-commit budget events/logs/statistics,
+soft-threshold cooperative compaction scheduled after the turn commit
+overlapping TTS/playback, hard-budget forced stop-the-world compaction before
+admitting a turn (same turn retried against the compacted blob), admin/test
+`context_compact {mode}` trigger, compaction model turn with separate
+ephemeral instruction + typed `compaction.commit` summary tool, candidate
+`<context-ack/>` verification before commit, atomic archive/snapshot +
+single `compaction` context blob replacement with unchanged system/turn-suffix
+files, checkpoint pin + `RebuildingContext` rebuild fallback, compaction
+non-cancellable/not-bargable semantics with queued utterances waiting,
+queued-group cancellation without affecting compaction, cumulative
+compaction stats/events and UI compaction mode/status. M7 packaging remains.The design snapshot is `docs/design.md`;
 the canonical design lives in the workspace at
 `/home/stella/media-hub-ws/docs/design/gabby.md`.
 
@@ -154,6 +152,9 @@ Canonical log record schema (`logs/gabbyd.jsonl`, `v: 1`): RFC3339 `ts`,
 - [docs/protocol-gateway.md](docs/protocol-gateway.md) — M3 public protocol
   (HTTP/WS/SSE + Unix socket), SessionView/attach/replay, capture/queue/ASR
   commands, surface/capture state machines, debug web UI
+- [docs/compaction-budgeting.md](docs/compaction-budgeting.md) — M6 token
+  budgeting, cooperative/forced compression transaction, archive/blob/
+  checkpoint rebuild, queue/cancel semantics, stats/events/tests/live smoke
 - [docs/barge-in-switching.md](docs/barge-in-switching.md) — M5 cooperative
   cancellation, interrupt/barge-in races, finish-turn session switching,
   fork/bootstrap, multi-persona, UI, tests/live smoke

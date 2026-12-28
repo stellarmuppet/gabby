@@ -17,6 +17,11 @@
   health check.
 - [`control-channel.md`](control-channel.md) — M2 versioned control schema and
   innermost streaming control-channel codec.
+- [`compaction-budgeting.md`](compaction-budgeting.md) — M6 256K token
+  budgeting (exact input_tokens, soft 80%/hard 90% + output headroom),
+  cooperative/forced/admin compaction transaction (model summary tool,
+  candidate ack, archive/snapshot/blob, checkpoint/rebuild), queue/cancel
+  semantics while compacting, stats/events/UI, tests/live smoke.
 - [`barge-in-switching.md`](barge-in-switching.md) — M5 cooperative
   cancellation scopes, interrupt/barge-in (pre/post-commit races), finish-turn
   session switching with surface Switching transaction, fork-at-rev/bootstrap,

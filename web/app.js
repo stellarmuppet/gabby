@@ -222,6 +222,8 @@
       'surface.switched', 'surface.bound', 'feedback.cue',
       'barge_in.requested', 'barge_in.started', 'barge_in.recorded', 'barge_in.cancelled',
       'barge_in.failed', 'interrupt.requested', 'turn.cancel_requested', 'turn.cancel_scope',
+      'context.budget', 'context.compaction.scheduled', 'context.compaction.started',
+      'context.compaction.committed', 'context.compaction.failed',
       'transcript.revised', 'utterance.captured', 'utterance.queued', 'utterance.cancelled',
       'utterance.coalesced', 'utterance.completed', 'capture.started', 'capture.committed',
       'capture.aborted', 'capture.timeout', 'capture.disconnected', 'capture.failed',
@@ -720,11 +722,19 @@
     const summary = $('context-summary');
     const view = state.view;
     if (view) {
+      const compactionText = view.compaction
+        ? (view.compaction.active
+            ? 'active (' + view.compaction.kind + '/' + view.compaction.trigger + ')'
+            : 'last ' + (view.compaction.status || 'ok') + ' (' + (view.compaction.kind || '') + '/' + (view.compaction.trigger || '') +
+              ', ' + (view.compaction.pre_tokens ?? '?') + '→' + (view.compaction.post_tokens ?? '?') + ' tokens)')
+        : 'idle';
       summary.textContent = 'context_rev ' + view.context_rev +
         ' · checkpoint ' + (view.loom_checkpoint || '(none)') +
         ' · last_context_tokens ' + (view.last_context_tokens === null || view.last_context_tokens === undefined ? '?' : view.last_context_tokens) +
-        ' · compaction ' + (view.compaction ? JSON.stringify(view.compaction) : 'idle');
-      $('compaction-status').textContent = view.compaction ? 'compacting (non-cancellable)' : 'not compacting';
+        ' · compaction ' + compactionText;
+      $('compaction-status').textContent = view.compaction && view.compaction.active
+        ? 'compacting (non-cancellable)'
+        : 'not compacting';
     } else {
       summary.textContent = '';
       $('compaction-status').textContent = '';
@@ -1046,7 +1056,8 @@
   }
 
   function triggerCompaction() {
-    command({ command: 'context_compact', mode: 'cooperative' })
+    const mode = $('compact-mode').value || 'cooperative';
+    command({ command: 'context_compact', mode })
       .then(() => { refreshSnapshotAndSessions(); refreshStats(); })
       .catch((e) => showError(e.message));
   }

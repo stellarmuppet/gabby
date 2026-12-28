@@ -21,6 +21,9 @@ endpoint = "http://127.0.0.1:8080"
 max_tokens = 262144
 soft_ratio = 0.80
 hard_ratio = 0.90
+# Output/tool headroom reserved by the hard budget check unless the chat
+# alias attributes specify a per-request max_tokens.
+output_headroom_tokens = 32768
 
 # Logical model aliases. Each maps to a Loom deployment id + preset (+ optional
 # endpoint override and free-form attributes).

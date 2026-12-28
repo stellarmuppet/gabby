@@ -327,6 +327,12 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
+    /// Admin/test trigger for context compaction (requires an idle session;
+    /// compaction itself is non-cancellable and runs to completion).
+    ContextCompact {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -388,6 +388,7 @@ async fn http_static_health_protocol_and_public_ui_only() {
         "earcon_list",
         "context_stats",
         "context_compact",
+        "compact-mode",
         "log_tail",
         "playback.audio",
         "playback.started",

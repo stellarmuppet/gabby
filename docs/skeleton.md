@@ -7,7 +7,8 @@ codec (`sw-ec0.3`), M3 public protocol gateway + utturn capture/ASR + debug UI
 shell (`sw-ec0.4`), and M4 turn loop + control/tool integration + feedback +
 TTS speech actor + context commit/extension + full debug UI (`sw-ec0.5`), and
 M5 cooperative cancel/interrupt/barge-in + finish-turn switch + fork/bootstrap/
-persona switching (`sw-ec0.6`).
+persona switching (`sw-ec0.6`), and M6 token budgeting + cooperative/forced
+compaction transaction (`sw-ec0.7`).
 
 ## Layout
 
@@ -22,7 +23,8 @@ src/                                      unified Rust library `//src:gabby`
   core/                                   state-machine trait, exhaustive harness, JobMachine,
                                           SurfaceBindingMachine, CaptureMachine, SessionMachine,
                                           feedback catalog/throttle, outcome validation,
-                                          Cancelling/BargeInRecording/Compacting seam
+                                          Cancelling/BargeInRecording/Compacting,
+                                          budget evaluation, compaction transaction
   control/                                schema-driven v1 control-channel codec, line discipline
   protocol/                               v1 history/session-log JSONL record schemas; public protocol later
   store/                                  persona SQLite schema/migrations, session files/snapshots,

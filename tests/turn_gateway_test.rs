@@ -8,7 +8,10 @@ use std::time::Duration;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use gabby::config::{GabbyConfig, GabbyPaths, JsonlLogger, ModelAlias};
-use gabby::daemons::{encode_wav_pcm16, serve_http, Gateway, GatewayOptions, EXTENSION_INSTRUCTION};
+use gabby::daemons::{
+    encode_wav_pcm16, serve_http, Gateway, GatewayOptions, COMPACTION_INSTRUCTION,
+    EXTENSION_INSTRUCTION,
+};
 use gabby::loom::{CancelToken, FakeChatResponse, FakeLoom, FakeWrite, LoomHttpClient};
 use gabby::protocol::records::SessionEvent;
 use gabby::protocol::view::SessionView;
@@ -96,6 +99,66 @@ async fn start_gateway_with_voice(
         _shutdown: shutdown,
         _tmp: tmp,
     }
+}
+
+async fn start_gateway_with_config(
+    fake: &FakeLoom,
+    options: GatewayOptions,
+    mut config: GabbyConfig,
+) -> TestServer {
+    let tmp = TempDir::new().unwrap();
+    let paths = GabbyPaths::new(tmp.path().join("home"));
+    paths.ensure_layout().unwrap();
+    config.loom.endpoint = fake.base_url();
+    let client = Arc::new(LoomHttpClient::from_config(&config).unwrap());
+    let logger = Arc::new(JsonlLogger::open(&paths.daemon_log()).unwrap());
+    let gateway = Gateway::new(paths.clone(), config, client, Some(logger), options).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = CancelToken::new();
+    let shutdown_clone = shutdown.clone();
+    tokio::spawn(async move {
+        let _ = serve_http(gateway, listener, shutdown_clone).await;
+    });
+    TestServer {
+        addr,
+        paths,
+        _shutdown: shutdown,
+        _tmp: tmp,
+    }
+}
+
+fn compaction_config(base_url: &str) -> GabbyConfig {
+    let mut config = test_config(base_url);
+    config.context.max_tokens = 1000;
+    config.context.soft_ratio = 0.8;
+    config.context.hard_ratio = 0.9;
+    config.context.output_headroom_tokens = 0;
+    config
+}
+
+fn compaction_plan(summary: &str, delay_ms: u64) -> FakeChatResponse {
+    let args = serde_json::to_string(&json!({"summary_text": summary})).unwrap();
+    let mut writes = vec![FakeWrite::data_json(&chunk(
+        json!({"role": "assistant"}),
+        None,
+    ))];
+    let calls = json!([{
+        "index": 0,
+        "id": "call-compact",
+        "type": "function",
+        "function": {"name": "compaction.commit", "arguments": args}
+    }]);
+    let call_chunk = FakeWrite::data_json(&chunk(json!({"tool_calls": calls}), None));
+    if delay_ms > 0 {
+        writes.push(FakeWrite::delayed(call_chunk.bytes, delay_ms));
+    } else {
+        writes.push(call_chunk);
+    }
+    writes.push(FakeWrite::data_json(&chunk(json!({}), Some("tool_calls"))));
+    writes.push(FakeWrite::data_json(&usage_chunk(30, 6)));
+    writes.push(FakeWrite::done());
+    FakeChatResponse::sse(writes)
 }
 
 struct TestWs {
@@ -431,9 +494,8 @@ fn ack_plan() -> FakeChatResponse {
 }
 
 fn read_history(srv: &TestServer, persona: &str, session: &str) -> String {
-    let store = open_persona(&srv.paths, persona).unwrap();
-    let path = store.resolve_path(&format!("sessions/{session}/history.jsonl"));
-    std::fs::read_to_string(path).unwrap()
+    std::fs::read_to_string(srv.paths.session_history_path(persona, session))
+        .unwrap_or_default()
 }
 
 fn read_session_metadata_readonly(paths: &GabbyPaths, persona: &str, session: &str) -> Value {
@@ -467,9 +529,7 @@ fn read_surface_bound_readonly(paths: &GabbyPaths, persona: &str, surface: &str)
 }
 
 fn read_session_log(srv: &TestServer, persona: &str, session: &str) -> String {
-    let store = open_persona(&srv.paths, persona).unwrap();
-    let path = store.resolve_path(&format!("sessions/{session}/log.jsonl"));
-    std::fs::read_to_string(path).unwrap()
+    std::fs::read_to_string(srv.paths.session_log_path(persona, session)).unwrap_or_default()
 }
 
 #[tokio::test]
@@ -674,9 +734,13 @@ async fn turn_text_speak_controls_extension_tts_and_history_exclusion() {
         .iter()
         .filter(|r| r.path == "/v1/chat/completions/input_tokens")
         .collect();
-    assert_eq!(token_requests.len(), 1);
-    assert_eq!(token_requests[0].header("x-loom-session"), None);
-    assert_eq!(token_requests[0].header("x-loom-checkpoint"), None);
+    // Exact token counts: before-turn planned shape + after-commit canonical
+    // budget evaluation (both stateless: no session/checkpoint headers).
+    assert_eq!(token_requests.len(), 2);
+    for token_request in &token_requests {
+        assert_eq!(token_request.header("x-loom-session"), None);
+        assert_eq!(token_request.header("x-loom-checkpoint"), None);
+    }
 
     let speech_requests: Vec<_> = requests
         .iter()
@@ -2670,4 +2734,748 @@ async fn m5_barge_in_during_playback_interrupts_speech_and_records() {
     assert_eq!(lines[0]["type"], "turn");
     assert_eq!(lines[1]["type"], "barge_in");
     assert_eq!(lines[1]["user_text"], "stop, listen to me");
+}
+
+
+#[tokio::test]
+async fn m6_cooperative_compaction_after_soft_threshold_overlaps_playback_and_queue_waits() {
+    let fake = FakeLoom::start();
+    fake.set_speech_pcm(vec![1u8, 0, 2, 0]);
+    fake.set_speech_delay(500);
+    // Counts: turn1 preparing 850 (soft 800 < 850 < hard 900), post-commit
+    // 850 -> schedule cooperative; compaction post blob 120; turn2 500/500.
+    for count in [850u64, 850, 120, 500, 500] {
+        fake.push_input_tokens(count);
+    }
+    fake.push_chat(content_plan(&["Hi."]));
+    fake.push_chat(ack_plan());
+    let summary = "The user said hello; remember green tea.";
+    fake.push_chat(compaction_plan(summary, 220));
+    fake.push_chat(ack_plan()); // candidate compacted context ack
+    fake.push_chat(content_plan(&["After compact."]));
+    fake.push_chat(ack_plan());
+    let config = compaction_config(&fake.base_url());
+    let srv = start_gateway_with_config(&fake, GatewayOptions::default(), config).await;
+    let mut ws = TestWs::connect(srv.addr).await;
+    let _ = setup_session(&mut ws, "alice", "s1").await;
+    ws.command_ok(Command::TurnText {
+        text: "first".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    let final_ev = ws.wait_event(|e| e.event_type == "response.final").await;
+    let turn1 = final_ev.data["turn_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == turn1)
+        .await;
+    let scheduled = ws
+        .wait_event(|e| e.event_type == "context.compaction.scheduled")
+        .await;
+    assert_eq!(scheduled.data["kind"], "cooperative");
+    assert_eq!(scheduled.data["trigger"], "soft_threshold");
+    let started = ws.wait_event(|e| e.event_type == "context.compaction.started").await;
+    assert_eq!(started.data["pre_tokens"], 850);
+    ws.wait_event(|e| e.event_type == "context.budget" && e.data["period"] == "after_commit")
+        .await;
+    ws.wait_event(|e| e.event_type == "playback.started" && e.data["kind"] == "response")
+        .await;
+
+    // Snapshot and status show active compaction; admin trigger rejects while
+    // compacting; barge-in/cancel cannot preempt it.
+    let mid = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(mid["compaction"]["active"], true);
+    assert_eq!(mid["compaction"]["kind"], "cooperative");
+    let (code, _) = ws
+        .command_err(Command::ContextCompact { mode: Some("cooperative".into()) })
+        .await;
+    assert_eq!(code, "compacting");
+    let (code, _) = ws
+        .command_err(Command::TurnCancel {
+            reason: Some("cannot cancel compaction".into()),
+            cancel_queued_group: None,
+        })
+        .await;
+    assert_eq!(code, "not_cancellable");
+
+    // New utterances arriving while Compacting are durably queued and wait;
+    // a queued group can be cancelled without affecting compaction.
+    ws.command_ok(Command::TurnText {
+        text: "during compaction".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    let doomed = ws
+        .command_ok(Command::TurnText {
+            text: "cancel this queued".to_string(),
+            surface_id: Some("mic".to_string()),
+            coalesce_group: None,
+            cancel_group: Some("kill".to_string()),
+        })
+        .await;
+    let doomed_entry = doomed["queue_entry"]["entry_id"].as_str().unwrap().to_string();
+    let cancelled = ws
+        .command_ok(Command::QueueCancelGroup {
+            cancel_group: "kill".to_string(),
+            reason: Some("cancel queued only".to_string()),
+            session_id: None,
+        })
+        .await;
+    assert_eq!(cancelled.as_array().unwrap().len(), 1);
+    assert_eq!(cancelled[0]["entry_id"], doomed_entry);
+    let mid = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(mid["compaction"]["active"], true);
+    let states: Vec<(&str, &str)> = mid["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| (q["state"].as_str().unwrap(), q["utterance_id"].as_str().unwrap()))
+        .collect();
+    assert!(states.iter().any(|(state, _)| *state == "queued"));
+    assert!(states.iter().any(|(state, _)| *state == "cancelled"));
+
+    let committed = ws.wait_event(|e| e.event_type == "context.compaction.committed").await;
+    assert_eq!(committed.data["context_rev"], 2);
+    assert_eq!(committed.data["kind"], "cooperative");
+    assert_eq!(committed.data["trigger"], "soft_threshold");
+    assert_eq!(committed.data["pre_tokens"], 850);
+    assert_eq!(committed.data["post_tokens"], 120);
+    assert_eq!(committed.data["summary_chars"], summary.chars().count());
+    assert_eq!(committed.data["summary_blob_bytes"], summary.len());
+    assert_eq!(committed.data["cache_rebuilt"], false);
+    assert!(committed.data["cache_error"].is_null());
+    assert_eq!(
+        committed.data["archive_path"],
+        "sessions/s1/history-archive/1.jsonl"
+    );
+    assert_eq!(
+        committed.data["snapshot_path"],
+        "sessions/s1/history-snapshots/2.jsonl"
+    );
+    assert_eq!(committed.data["stats"]["cooperative_started"], 1);
+    assert_eq!(committed.data["stats"]["committed"], 1);
+    assert_eq!(committed.data["stats"]["emergency_compactions"], 0);
+    // Compaction committed while response speech playback is still running.
+    assert!(ws
+        .seen_event(|e| e.event_type == "playback.finished" && e.data["kind"] == "response")
+        .is_none());
+    ws.wait_event(|e| e.event_type == "playback.finished" && e.data["kind"] == "response")
+        .await;
+    ws.wait_event(|e| e.event_type == "checkpoint.pinned" && e.data["compaction"] == true)
+        .await;
+
+    // Canonical rev2 snapshot is a single compaction blob; old turn
+    // archived; instructions untouched. (The queued turn may already be
+    // consuming the blob live after compaction completes.)
+    let snapshot2 = std::fs::read_to_string(srv.paths.session_snapshot_path("alice", "s1", 2)).unwrap();
+    assert_eq!(snapshot2.lines().count(), 1);
+    let blob: Value = serde_json::from_str(snapshot2.lines().next().unwrap()).unwrap();
+    assert_eq!(blob["type"], "compaction");
+    assert_eq!(blob["summary_text"], summary);
+    assert_eq!(blob["metadata"]["trigger"], "soft_threshold");
+    assert_eq!(blob["metadata"]["pre_tokens"], 850);
+    let archive = std::fs::read_to_string(srv.paths.session_archive_path("alice", "s1", 1)).unwrap();
+    assert_eq!(archive.lines().count(), 1);
+    assert!(archive.contains("first"));
+    assert!(archive.contains("Hi."));
+    assert!(srv.paths.session_snapshot_path("alice", "s1", 1).exists());
+    assert_eq!(
+        std::fs::read_to_string(srv.paths.session_system_path("alice", "s1")).unwrap(),
+        "You are Gabby."
+    );
+    assert_eq!(
+        std::fs::read_to_string(srv.paths.session_turn_suffix_path("alice", "s1")).unwrap(),
+        "Keep replies short."
+    );
+
+    // The queued utterance now processes after compaction (cancelled one does
+    // not), using the compacted context + unchanged turn suffix.
+    let final2 = ws
+        .wait_event(|e| e.event_type == "response.final" && e.data["outcome"]["text"] == "After compact.")
+        .await;
+    let turn2 = final2.data["turn_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == turn2)
+        .await;
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["context_rev"], 3);
+    assert!(snap["active_turn"].is_null());
+    assert!(snap["compaction"]["active"] == false || snap["compaction"].is_object());
+    let history2 = read_history(&srv, "alice", "s1");
+    let lines: Vec<Value> = history2
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["type"], "compaction");
+    assert_eq!(lines[1]["type"], "turn");
+    assert_eq!(lines[1]["user_text"], "during compaction");
+    assert_eq!(lines[1]["assistant"]["text"], "After compact.");
+    assert!(!history2.contains("cancel this queued"));
+    assert!(!history2.contains(COMPACTION_INSTRUCTION));
+    assert!(!history2.contains(EXTENSION_INSTRUCTION));
+    let log_text = read_session_log(&srv, "alice", "s1");
+    for forbidden in [
+        COMPACTION_INSTRUCTION,
+        "Context compaction turn",
+        "\"tool_calls\"",
+        "call-compact",
+        "context-ack",
+    ] {
+        assert!(!log_text.contains(forbidden), "session log leaked {forbidden:?}");
+    }
+    assert!(log_text.contains("context.compaction.scheduled"));
+    assert!(log_text.contains("context.compaction.started"));
+    assert!(log_text.contains("context.compaction.committed"));
+
+    // Requests: compaction turn carried only compaction.commit + ephemeral
+    // compaction instruction; next turn saw the blob as developer context.
+    let chats: Vec<Value> = fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/v1/chat/completions")
+        .map(|r| r.json_body())
+        .collect();
+    let compaction_request = chats
+        .iter()
+        .find(|body| {
+            body.get("tools")
+                .and_then(Value::as_array)
+                .map(|tools| {
+                    tools.len() == 1
+                        && tools[0]["function"]["name"] == "compaction.commit"
+                })
+                .unwrap_or(false)
+        })
+        .expect("compaction model request");
+    let compaction_messages = compaction_request["messages"].as_array().unwrap();
+    assert!(compaction_messages
+        .iter()
+        .any(|m| m["content"] == COMPACTION_INSTRUCTION));
+    assert!(!compaction_request.to_string().contains("Control channel (v1)"));
+    let after_request = chats
+        .iter()
+        .find(|body| {
+            body["messages"].as_array().map(|msgs| {
+                msgs.iter().any(|m| m["content"] == "during compaction")
+            }).unwrap_or(false)
+        })
+        .expect("next turn request after compaction");
+    let after_messages = after_request["messages"].as_array().unwrap();
+    let roles: Vec<&str> = after_messages
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles[0], "system");
+    assert_eq!(after_messages[0]["content"], "You are Gabby.");
+    assert_eq!(after_messages[1]["role"], "developer");
+    assert_eq!(after_messages[1]["content"], summary);
+    assert!(after_messages
+        .iter()
+        .any(|m| m["content"] == "Keep replies short."));
+    assert_eq!(after_messages.last().unwrap()["content"], "during compaction");
+    assert!(!after_request.to_string().contains(COMPACTION_INSTRUCTION));
+
+    let stats = ws.command_ok(Command::ContextStats).await;
+    assert_eq!(stats["thresholds"]["output_headroom_tokens"], 0);
+    assert_eq!(stats["compaction_stats"]["cooperative_started"], 1);
+    assert_eq!(stats["compaction_stats"]["committed"], 1);
+    assert_eq!(stats["compaction_stats"]["emergency_compactions"], 0);
+    assert_eq!(stats["compaction_stats"]["last"]["status"], "committed");
+    assert_eq!(stats["last_compaction"]["pre_tokens"], 850);
+    assert_eq!(stats["last_compaction"]["post_tokens"], 120);
+}
+
+#[tokio::test]
+async fn m6_hard_budget_forces_compaction_before_admitting_turn() {
+    let fake = FakeLoom::start();
+    // turn1: 100/100; turn2 preparing 950 -> forced compaction; blob post 120;
+    // retry preparing 200; turn2 post 200.
+    for count in [100u64, 100, 950, 120, 200, 200] {
+        fake.push_input_tokens(count);
+    }
+    fake.push_chat(content_plan(&["First."]));
+    fake.push_chat(ack_plan());
+    fake.push_chat(compaction_plan("Compact summary for forced retry.", 0));
+    fake.push_chat(ack_plan());
+    fake.push_chat(content_plan(&["Second after compaction."]));
+    fake.push_chat(ack_plan());
+    let config = compaction_config(&fake.base_url());
+    let srv = start_gateway_with_config(&fake, GatewayOptions::default(), config).await;
+    let mut ws = TestWs::connect(srv.addr).await;
+    let _ = setup_session(&mut ws, "alice", "s1").await;
+    ws.command_ok(Command::TurnText {
+        text: "first".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    let final1 = ws
+        .wait_event(|e| e.event_type == "response.final" && e.data["outcome"]["text"] == "First.")
+        .await;
+    let turn1 = final1.data["turn_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == turn1)
+        .await;
+
+    ws.command_ok(Command::TurnText {
+        text: "second question".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    let budget = ws
+        .wait_event(|e| {
+            e.event_type == "context.budget"
+                && e.data["period"] == "before_turn"
+                && e.data["hard_exceeded"] == true
+        })
+        .await;
+    assert_eq!(budget.data["action"], "compact_forced");
+    assert_eq!(budget.data["input_tokens"], 950);
+    assert_eq!(budget.data["hard_reason"], "hard_threshold");
+    let scheduled = ws
+        .wait_event(|e| e.event_type == "context.compaction.scheduled" && e.data["kind"] == "forced")
+        .await;
+    assert_eq!(scheduled.data["trigger"], "hard_budget");
+    let committed = ws.wait_event(|e| e.event_type == "context.compaction.committed").await;
+    assert_eq!(committed.data["context_rev"], 2);
+    assert_eq!(committed.data["kind"], "forced");
+    assert_eq!(committed.data["trigger"], "hard_budget");
+    assert_eq!(committed.data["pre_tokens"], 950);
+    assert_eq!(committed.data["post_tokens"], 120);
+    assert_eq!(committed.data["stats"]["forced_started"], 1);
+    assert_eq!(committed.data["stats"]["emergency_compactions"], 1);
+    // The pending turn was not admitted until compaction finished; it retries
+    // against the compacted canonical blob and commits rev3.
+    let final2 = ws
+        .wait_event(|e| {
+            e.event_type == "response.final"
+                && e.data["outcome"]["text"] == "Second after compaction."
+        })
+        .await;
+    let turn2 = final2.data["turn_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == turn2)
+        .await;
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["context_rev"], 3);
+    assert!(snap["active_turn"].is_null());
+    let history_text = read_history(&srv, "alice", "s1");
+    let lines: Vec<Value> = history_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["type"], "compaction");
+    assert_eq!(lines[0]["summary_text"], "Compact summary for forced retry.");
+    assert_eq!(lines[1]["type"], "turn");
+    assert_eq!(lines[1]["user_text"], "second question");
+    assert_eq!(lines[1]["assistant"]["text"], "Second after compaction.");
+    let archive = std::fs::read_to_string(srv.paths.session_archive_path("alice", "s1", 1)).unwrap();
+    assert!(archive.contains("First."));
+    assert_eq!(
+        std::fs::read_to_string(srv.paths.session_system_path("alice", "s1")).unwrap(),
+        "You are Gabby."
+    );
+    // Second turn request included the compacted blob context.
+    let chats: Vec<Value> = fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/v1/chat/completions")
+        .map(|r| r.json_body())
+        .collect();
+    let turn2_request = chats
+        .iter()
+        .find(|body| {
+            body["messages"]
+                .as_array()
+                .map(|msgs| msgs.iter().any(|m| m["content"] == "second question"))
+                .unwrap_or(false)
+        })
+        .expect("retried turn request");
+    let msgs = turn2_request["messages"].as_array().unwrap();
+    assert!(msgs
+        .iter()
+        .any(|m| m["role"] == "developer" && m["content"] == "Compact summary for forced retry."));
+    assert!(msgs
+        .iter()
+        .any(|m| m["role"] == "developer" && m["content"] == "Keep replies short."));
+    // Order: budget hard_exceeded -> compaction scheduled/committed -> final.
+    let order = |pred: &dyn Fn(&SessionEvent) -> bool| -> usize {
+        ws.events.iter().position(|e| pred(e)).unwrap()
+    };
+    let idx_hard = order(&|e| {
+        e.event_type == "context.budget"
+            && e.data["period"] == "before_turn"
+            && e.data["action"] == "compact_forced"
+    });
+    let idx_started = order(&|e| e.event_type == "context.compaction.started");
+    let idx_committed = order(&|e| e.event_type == "context.compaction.committed");
+    let idx_final2 = order(&|e| {
+        e.event_type == "response.final"
+            && e.data["outcome"]["text"] == "Second after compaction."
+    });
+    assert!(idx_hard < idx_started && idx_started < idx_committed && idx_committed < idx_final2);
+    let stats = ws.command_ok(Command::ContextStats).await;
+    assert_eq!(stats["compaction_stats"]["forced_started"], 1);
+    assert_eq!(stats["compaction_stats"]["emergency_compactions"], 1);
+    assert_eq!(stats["compaction_stats"]["cooperative_started"], 0);
+}
+
+#[tokio::test]
+async fn m6_compaction_failure_keeps_old_context_and_processes_queued_after() {
+    let fake = FakeLoom::start();
+    // turn1 soft trigger 850/850; compaction model returns prose without
+    // tool call after delay -> explicit failure; queued turn2 then runs.
+    for count in [850u64, 850, 500, 500] {
+        fake.push_input_tokens(count);
+    }
+    fake.push_chat(content_plan(&["Hi."]));
+    fake.push_chat(ack_plan());
+    fake.push_chat(delayed_plan("I refuse to call the tool.", 180));
+    fake.push_chat(content_plan(&["Still works."]));
+    fake.push_chat(ack_plan());
+    let config = compaction_config(&fake.base_url());
+    let srv = start_gateway_with_config(&fake, GatewayOptions::default(), config).await;
+    let mut ws = TestWs::connect(srv.addr).await;
+    let _ = setup_session(&mut ws, "alice", "s1").await;
+    ws.command_ok(Command::TurnText {
+        text: "first".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    let final1 = ws
+        .wait_event(|e| e.event_type == "response.final" && e.data["outcome"]["text"] == "Hi.")
+        .await;
+    let turn1 = final1.data["turn_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == turn1)
+        .await;
+    ws.wait_event(|e| e.event_type == "context.compaction.started").await;
+    ws.command_ok(Command::TurnText {
+        text: "after failed compaction".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    let failed = ws.wait_event(|e| e.event_type == "context.compaction.failed").await;
+    assert_eq!(failed.data["kind"], "cooperative");
+    assert!(failed.data["reason"].as_str().unwrap().contains("exactly one compaction.commit"));
+    assert_eq!(failed.data["stats"]["failed"], 1);
+    let error = ws
+        .wait_event(|e| e.event_type == "error" && e.data["source"] == "compaction")
+        .await;
+    assert_eq!(error.data["code"], "compaction_failed");
+    // Old history is still effective (only turn1) before the queued turn runs.
+    let history_after_failure = read_history(&srv, "alice", "s1");
+    assert_eq!(history_after_failure.lines().count(), 1);
+    assert!(history_after_failure.contains("\"turn\""));
+    assert!(history_after_failure.contains("first"));
+    assert!(history_after_failure.contains("Hi."));
+    assert!(!srv.paths.session_archive_path("alice", "s1", 1).exists());
+    // Queued turn processes after failed compaction and succeeds.
+    let final2 = ws
+        .wait_event(|e| {
+            e.event_type == "response.final" && e.data["outcome"]["text"] == "Still works."
+        })
+        .await;
+    let turn2 = final2.data["turn_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == turn2)
+        .await;
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["context_rev"], 2);
+    assert!(snap["active_turn"].is_null());
+    let history = read_history(&srv, "alice", "s1");
+    assert_eq!(history.lines().count(), 2);
+    assert!(history.contains("after failed compaction"));
+    assert!(!history.contains("compaction.commit"));
+    let stats = ws.command_ok(Command::ContextStats).await;
+    assert_eq!(stats["compaction_stats"]["failed"], 1);
+    assert_eq!(stats["compaction_stats"]["committed"], 0);
+    assert_eq!(stats["compaction_stats"]["last"]["status"], "failed");
+}
+
+#[tokio::test]
+async fn m6_compaction_is_not_cancellable_and_barge_in_queues_until_after_commit() {
+    let fake = FakeLoom::start();
+    // turn1 850/850 soft -> compaction delayed 220ms; blob post 120; barge-in
+    // record token count 140.
+    for count in [850u64, 850, 120, 140] {
+        fake.push_input_tokens(count);
+    }
+    fake.push_chat(content_plan(&["Hi."]));
+    fake.push_chat(ack_plan());
+    fake.push_chat(compaction_plan("Compacted before barge-in.", 220));
+    fake.push_chat(ack_plan()); // candidate compacted ack
+    fake.push_chat(ack_plan()); // barge-in extension ack
+    let config = compaction_config(&fake.base_url());
+    let srv = start_gateway_with_config(&fake, GatewayOptions::default(), config).await;
+    let mut ws = TestWs::connect(srv.addr).await;
+    let _ = setup_session(&mut ws, "alice", "s1").await;
+    ws.command_ok(Command::TurnText {
+        text: "first".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    let final1 = ws
+        .wait_event(|e| e.event_type == "response.final" && e.data["outcome"]["text"] == "Hi.")
+        .await;
+    let turn1 = final1.data["turn_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == turn1)
+        .await;
+    ws.wait_event(|e| e.event_type == "context.compaction.started").await;
+
+    // Cancel rejected; interrupt partial; barge-in queued after compaction.
+    let (code, _) = ws
+        .command_err(Command::TurnCancel {
+            reason: Some("stop compaction".into()),
+            cancel_queued_group: None,
+        })
+        .await;
+    assert_eq!(code, "not_cancellable");
+    let interrupt = ws
+        .command_ok(Command::Interrupt {
+            reason: Some("interrupt".into()),
+            cancel_queued_group: None,
+        })
+        .await;
+    assert_eq!(interrupt["accepted"], false);
+    assert_eq!(interrupt["partial"], true);
+    assert!(interrupt["reason"]
+        .as_str()
+        .unwrap()
+        .contains("not_cancellable:compacting"));
+    let barge = ws
+        .command_ok(Command::BargeIn {
+            text: Some("queued barge-in".to_string()),
+            utterance_id: None,
+            audio_base64: None,
+            media_type: None,
+            surface_id: Some("mic".to_string()),
+            sample_rate: None,
+            channels: None,
+            reason: Some("barge during compaction".to_string()),
+            cancel_queued_group: None,
+            cancel_group: None,
+        })
+        .await;
+    assert_eq!(barge["queued_after_commit"], true);
+    assert_eq!(barge["commit_race"], "after_commit");
+    assert_eq!(barge["cancel_requested"], false);
+    let barge_id = barge["barge_in_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "barge_in.requested").await;
+    let committed = ws.wait_event(|e| e.event_type == "context.compaction.committed").await;
+    assert_eq!(committed.data["context_rev"], 2);
+    assert_eq!(committed.data["stats"]["failed"], 0);
+    let recorded = ws
+        .wait_event(|e| e.event_type == "barge_in.recorded" && e.data["barge_in_id"] == barge_id)
+        .await;
+    assert_eq!(recorded.data["context_rev"], 3);
+    assert_eq!(recorded.data["user_text"], "queued barge-in");
+    assert!(ws
+        .seen_event(|e| e.event_type == "context.compaction.failed")
+        .is_none());
+    assert!(ws.seen_event(|e| e.event_type == "turn.cancelled").is_none());
+    let history_text = read_history(&srv, "alice", "s1");
+    let lines: Vec<Value> = history_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["type"], "compaction");
+    assert_eq!(lines[1]["type"], "barge_in");
+    assert_eq!(lines[1]["user_text"], "queued barge-in");
+    ws.wait_event(|e| {
+        e.event_type == "turn.phase" && e.data["phase"] == "idle" && e.data["turn_id"] == barge_id
+    })
+    .await;
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["context_rev"], 3);
+    assert!(snap["active_turn"].is_null());
+    assert!(snap["pending_barge_in"].is_null());
+}
+
+#[tokio::test]
+async fn m6_admin_compaction_pin_failure_rebuilds_cache_and_recovers_on_next_turn() {
+    let fake = FakeLoom::start();
+    for count in [42u64, 42, 10, 42, 42] {
+        fake.push_input_tokens(count);
+    }
+    fake.push_chat(content_plan(&["Before admin compaction."]));
+    fake.push_chat(ack_plan());
+    fake.push_chat(compaction_plan("Admin compacted summary.", 0));
+    fake.push_chat(ack_plan()); // candidate compacted ack
+    fake.push_chat(ack_plan()); // rebuild ack after pin failure
+    fake.push_chat(content_plan(&["After rebuild recovery."]));
+    fake.push_chat(ack_plan());
+    let srv = start_gateway(&fake, GatewayOptions::default()).await;
+    let mut ws = TestWs::connect(srv.addr).await;
+    let _ = setup_session(&mut ws, "alice", "s1").await;
+    ws.command_ok(Command::TurnText {
+        text: "hello".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    let final1 = ws
+        .wait_event(|e| {
+            e.event_type == "response.final"
+                && e.data["outcome"]["text"] == "Before admin compaction."
+        })
+        .await;
+    let turn1 = final1.data["turn_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == turn1)
+        .await;
+    // Persistent checkpoint pin failure through compaction and rebuild.
+    fake.set_checkpoint_error(
+        404,
+        json!({"error": {"message": "checkpoint store gone", "code": "NOT_FOUND", "type": "loom_request_error"}}),
+    );
+
+    // Admin trigger while a turn is active is rejected; idle accepts.
+    let started = ws
+        .command_ok(Command::ContextCompact { mode: Some("forced".into()) })
+        .await;
+    assert_eq!(started["started"], true);
+    assert_eq!(started["kind"], "forced");
+    assert_eq!(started["trigger"], "admin");
+    let (code, _) = ws
+        .command_err(Command::ContextCompact { mode: Some("forced".into()) })
+        .await;
+    assert_eq!(code, "compacting");
+    let committed = ws.wait_event(|e| e.event_type == "context.compaction.committed").await;
+    assert_eq!(committed.data["context_rev"], 2);
+    assert_eq!(committed.data["trigger"], "admin");
+    assert_eq!(committed.data["post_tokens"], 10);
+    assert_eq!(committed.data["cache_rebuilt"], false);
+    assert!(committed.data["cache_error"].is_string());
+    assert_eq!(committed.data["stats"]["forced_started"], 1);
+    assert_eq!(committed.data["stats"]["emergency_compactions"], 0); // admin, not hard budget
+    ws.wait_event(|e| e.event_type == "context.rebuilding").await;
+    let rebuild_failed = ws.wait_event(|e| e.event_type == "context.rebuild_failed").await;
+    assert_eq!(rebuild_failed.data["context_rev"], 2);
+    ws.wait_event(|e| e.event_type == "error" && e.data["source"] == "compaction_cache")
+        .await;
+    ws.wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "idle")
+        .await;
+    // Canonical history is the committed blob (valid, no half-compacted state)
+    // while the cache is explicitly RebuildingContext.
+    let history_text = read_history(&srv, "alice", "s1");
+    assert_eq!(history_text.lines().count(), 1);
+    let blob: Value = serde_json::from_str(history_text.lines().next().unwrap()).unwrap();
+    assert_eq!(blob["type"], "compaction");
+    assert_eq!(blob["summary_text"], "Admin compacted summary.");
+    let stats = ws.command_ok(Command::ContextStats).await;
+    assert!(stats["cache"]["status"]["rebuilding_context"].is_object());
+    assert_eq!(stats["compaction_stats"]["last"]["status"], "committed");
+    assert_eq!(stats["last_compaction"]["trigger"], "admin");
+
+    // Restore checkpoints: the next turn rebuilds from canonical blob during
+    // extension and pins; cache returns Ready.
+    fake.clear_checkpoint_error();
+    ws.command_ok(Command::TurnText {
+        text: "after rebuild".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    let final2 = ws
+        .wait_event(|e| {
+            e.event_type == "response.final"
+                && e.data["outcome"]["text"] == "After rebuild recovery."
+        })
+        .await;
+    let turn2 = final2.data["turn_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == turn2)
+        .await;
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["context_rev"], 3);
+    assert!(snap["active_turn"].is_null());
+    let stats = ws.command_ok(Command::ContextStats).await;
+    assert_eq!(stats["cache"]["status"], "ready");
+    let history2 = read_history(&srv, "alice", "s1");
+    let lines: Vec<Value> = history2
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["type"], "compaction");
+    assert_eq!(lines[1]["type"], "turn");
+    assert_eq!(lines[1]["user_text"], "after rebuild");
+    assert_eq!(lines[1]["assistant"]["text"], "After rebuild recovery.");
+}
+
+
+#[tokio::test]
+async fn m6_admin_compaction_rejects_active_turn_and_compacts_empty_history() {
+    let fake = FakeLoom::start();
+    // Hold-open active turn for the active-turn rejection check.
+    fake.push_chat(FakeChatResponse::sse_hold_open(
+        vec![FakeWrite::data_json(&chunk(json!({"role": "assistant"}), None))],
+        20,
+    ));
+    fake.push_chat(compaction_plan("Fresh session summary.", 0));
+    fake.push_chat(ack_plan());
+    let config = compaction_config(&fake.base_url());
+    let srv = start_gateway_with_config(&fake, GatewayOptions::default(), config).await;
+    let mut ws = TestWs::connect(srv.addr).await;
+    let _ = setup_session(&mut ws, "alice", "s1").await;
+    ws.command_ok(Command::TurnText {
+        text: "active".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    ws.wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "generating")
+        .await;
+    let (code, _) = ws
+        .command_err(Command::ContextCompact { mode: Some("forced".into()) })
+        .await;
+    assert_eq!(code, "turn_active");
+    let (code, _) = ws
+        .command_err(Command::ContextCompact { mode: Some("bogus".into()) })
+        .await;
+    assert_eq!(code, "invalid_request");
+    ws.command_ok(Command::TurnCancel {
+        reason: Some("clear active turn".to_string()),
+        cancel_queued_group: None,
+    })
+    .await;
+    ws.wait_event(|e| e.event_type == "turn.cancelled").await;
+    ws.wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "idle")
+        .await;
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["context_rev"], 0);
+    assert!(snap["active_turn"].is_null());
+    // Admin cooperative trigger on an empty session compacts to a blob at rev1.
+    let started = ws
+        .command_ok(Command::ContextCompact { mode: Some("cooperative".into()) })
+        .await;
+    assert_eq!(started["started"], true);
+    assert_eq!(started["kind"], "cooperative");
+    let committed = ws.wait_event(|e| e.event_type == "context.compaction.committed").await;
+    assert_eq!(committed.data["context_rev"], 1);
+    assert_eq!(committed.data["trigger"], "admin");
+    assert_eq!(committed.data["kind"], "cooperative");
+    assert!(committed.data["archive_path"].is_null());
+    ws.wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "idle")
+        .await;
+    let history_text = read_history(&srv, "alice", "s1");
+    assert_eq!(history_text.lines().count(), 1);
+    let blob: Value = serde_json::from_str(history_text.lines().next().unwrap()).unwrap();
+    assert_eq!(blob["type"], "compaction");
+    assert_eq!(blob["summary_text"], "Fresh session summary.");
+    assert_eq!(blob["metadata"]["archived_from_rev"], 0);
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["context_rev"], 1);
+    assert!(snap["active_turn"].is_null());
 }

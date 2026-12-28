@@ -112,3 +112,15 @@ rejected). The exhaustive sweep in `tests/turn_state_test.rs` covers all new
 states/events and stale-id rejects; M5 gateway tests cover cancellation races,
 playback interrupt, barge-in before/after commit, pending switch/surface
 transaction, and fork/bootstrap/persona flows.
+
+## Compaction + budget (M6)
+
+Pure `core::budget::evaluate_budget` applies exact Loom `input_tokens` counts
+against `max_tokens`, soft/hard thresholds, and output/tool headroom
+(`hard = input >= hard_threshold || input + output_budget > max_tokens`).
+`tests/turn_state_test.rs` covers 256K default boundaries (209,715 / 235,929 /
+229,376 headroom boundary), requested-output override, and tight limits;
+`tests/turn_gateway_test.rs` covers forced `Preparing → Compacting{turn_id} →
+Preparing` retry, cooperative/admin `Compacting{turn_id:None} → Idle`,
+non-cancellable/barge-in queueing, failure rollback/preservation, and
+checkpoint rebuild recovery.

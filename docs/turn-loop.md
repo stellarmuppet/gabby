@@ -265,6 +265,18 @@ hardcoded in source; a missing configured voice yields an explicit
   status; daemon log tail; live events and raw protocol inspector. Uses only
   `/v1/ws` and static assets.
 
+## M6 additions
+
+Token budgeting and compaction (see [`compaction-budgeting.md`](compaction-budgeting.md)):
+before-turn exact `input_tokens` budget checks (`context.budget`), soft
+threshold cooperative compaction after commit overlapping TTS, hard-budget
+forced compaction retried in `Preparing`, compaction model turn with
+`compaction.commit` tool, candidate ack validation, archive/snapshot single
+`compaction` blob commit, checkpoint pin/rebuild fallback, non-cancellable/
+not-bargable `Compacting` with queued utterances waiting, admin
+`context_compact` trigger, `SessionView.compaction`/`ContextStats` stats, and
+UI compaction mode/status.
+
 ## Tests and live smoke
 
 - `tests/turn_state_test.rs`: exhaustive SessionMachine sweep, stale-id

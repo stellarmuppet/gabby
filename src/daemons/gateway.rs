@@ -208,6 +208,25 @@ impl AsrJobRuntime {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct CompactionActive {
+    pub kind: String,
+    pub trigger: String,
+    pub stage: String,
+    pub started_at: String,
+    pub pre_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct CompactionStats {
+    pub cooperative_started: u64,
+    pub forced_started: u64,
+    pub committed: u64,
+    pub failed: u64,
+    pub emergency_compactions: u64,
+    pub last: Option<Value>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PendingBargeIn {
     pub barge_in_id: String,
@@ -242,6 +261,8 @@ pub(crate) struct SessionRuntime {
     pub active_turn: Option<ActiveTurnRuntime>,
     pub pending_switch: Option<PendingSwitch>,
     pub pending_barge_in: Option<PendingBargeIn>,
+    pub compaction_active: Option<CompactionActive>,
+    pub last_compaction: Option<Value>,
     pub feedback_throttle: FeedbackThrottle,
     pub started: Instant,
     pub last_usage: Option<crate::loom::TokenUsage>,
@@ -254,6 +275,8 @@ impl SessionRuntime {
             active_turn: None,
             pending_switch: None,
             pending_barge_in: None,
+            compaction_active: None,
+            last_compaction: None,
             feedback_throttle: FeedbackThrottle::new(feedback_rate_limit_ms),
             started: Instant::now(),
             last_usage: None,
@@ -270,6 +293,7 @@ pub(crate) struct GatewayInner {
     pub(crate) last_published: HashMap<(String, String), u64>,
     pub(crate) sessions: HashMap<(String, String), SessionRuntime>,
     pub(crate) connection_switches: HashMap<String, (String, String)>,
+    pub(crate) compaction_stats: CompactionStats,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -348,6 +372,7 @@ impl Gateway {
                 last_published: HashMap::new(),
                 sessions: HashMap::new(),
                 connection_switches: HashMap::new(),
+                compaction_stats: CompactionStats::default(),
             }),
         }))
     }
@@ -660,6 +685,20 @@ impl Gateway {
                 "session_state": runtime.map(|r| r.state.phase()),
             })
         });
+        let compaction = runtime.and_then(|rt| {
+            if let Some(active) = &rt.compaction_active {
+                Some(json!({
+                    "active": true,
+                    "kind": active.kind,
+                    "trigger": active.trigger,
+                    "stage": active.stage,
+                    "started_at": active.started_at,
+                    "pre_tokens": active.pre_tokens,
+                }))
+            } else {
+                rt.last_compaction.clone()
+            }
+        });
         let pending_switch = runtime.and_then(|rt| rt.pending_switch.as_ref().map(|p| p.to_session_id.clone()));
         let pending_barge_in = runtime.and_then(|rt| rt.pending_barge_in.as_ref()).map(|pb| {
             json!({
@@ -681,7 +720,7 @@ impl Gateway {
             context_rev: session.context_rev,
             active_turn,
             active_capture,
-            compaction: None,
+            compaction,
             queue,
             bindings,
             recent_utterances,
@@ -1535,6 +1574,10 @@ impl Gateway {
                 serde_json::to_value(view)
                     .map_err(|e| proto_err("internal", format!("serialize: {e}")))
             }
+            Command::ContextCompact { mode } => {
+                let (persona, session) = self.ctx_session(&ctx)?;
+                self.start_admin_compaction(&persona, &session, mode.as_deref())
+            }
             Command::LogTail { limit } => {
                 let limit = limit.unwrap_or(50).min(500);
                 let path = self.paths.daemon_log();
@@ -1568,6 +1611,15 @@ impl Gateway {
                     "entry_id": pb.entry_id,
                     "source": pb.source,
                 })));
+                let compaction_active = runtime.and_then(|r| r.compaction_active.as_ref().map(|a| json!({
+                    "kind": a.kind,
+                    "trigger": a.trigger,
+                    "stage": a.stage,
+                    "started_at": a.started_at,
+                    "pre_tokens": a.pre_tokens,
+                })));
+                let last_compaction = runtime.and_then(|r| r.last_compaction.clone());
+                let compaction_stats = serde_json::to_value(&inner.compaction_stats).unwrap_or(Value::Null);
                 serde_json::to_value(json!({
                     "persona_id": persona,
                     "session_id": session,
@@ -1577,6 +1629,9 @@ impl Gateway {
                     "state_phase": state_phase,
                     "pending_switch": pending_switch,
                     "pending_barge_in": pending_barge_in,
+                    "compaction_active": compaction_active,
+                    "last_compaction": last_compaction,
+                    "compaction_stats": compaction_stats,
                     "last_usage": last_usage,
                     "cache": cache_state.map(|s| json!({
                         "session_id": s.session_id,
@@ -1596,6 +1651,7 @@ impl Gateway {
                         "hard_ratio": self.config.context.hard_ratio,
                         "soft_threshold_tokens": self.config.context.soft_threshold_tokens(),
                         "hard_threshold_tokens": self.config.context.hard_threshold_tokens(),
+                        "output_headroom_tokens": self.config.context.output_headroom_tokens,
                     },
                 }))
                 .map_err(|e| proto_err("internal", format!("serialize: {e}")))

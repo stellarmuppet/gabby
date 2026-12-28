@@ -13,6 +13,7 @@
 //! session, turn, capture, surface, and gateway machines following the same
 //! pattern, executed by tokio task actors.
 
+pub mod budget;
 pub mod capture;
 pub mod feedback;
 pub mod harness;
@@ -21,6 +22,9 @@ pub mod state_machine;
 pub mod surface;
 pub mod turn;
 
+pub use budget::{
+    BudgetEvaluation, BudgetLimits, HardBudgetReason, evaluate_budget,
+};
 pub use capture::{
     CaptureAction, CaptureEvent, CaptureMachine, CaptureReject, CaptureState,
 };

@@ -1,0 +1,4 @@
+# Gabby Bazel defaults: source-tree Bazel with bzlmod.
+common --enable_bzlmod
+common --lockfile_mode=error
+test --test_output=errors

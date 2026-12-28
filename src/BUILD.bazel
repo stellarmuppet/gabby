@@ -1,0 +1,16 @@
+# Copyright 2026 stellarmuppet
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+package(default_visibility = ["//visibility:public"])
+
+# One unified Gabby library target laid out by module directories (like a
+# C++ project). Architectural boundaries are module/API rules until separate
+# Bazel targets are introduced by later milestones.
+rust_library(
+    name = "gabby",
+    srcs = glob(["**/*.rs"]),
+    crate_root = "lib.rs",
+    edition = "2021",
+)

@@ -1,0 +1,13 @@
+# Copyright 2026 stellarmuppet
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_rust//rust:defs.bzl", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rust_test(
+    name = "skeleton_test",
+    srcs = ["skeleton_test.rs"],
+    edition = "2021",
+    deps = ["//src:gabby"],
+)

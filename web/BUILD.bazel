@@ -1,0 +1,9 @@
+# Copyright 2026 stellarmuppet
+# SPDX-License-Identifier: Apache-2.0
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "index.html",
+    "app.js",
+])

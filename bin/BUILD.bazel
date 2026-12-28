@@ -1,0 +1,20 @@
+# Copyright 2026 stellarmuppet
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_rust//rust:defs.bzl", "rust_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+rust_binary(
+    name = "gabbyd",
+    srcs = ["gabbyd.rs"],
+    edition = "2021",
+    deps = ["//src:gabby"],
+)
+
+rust_binary(
+    name = "gabby",
+    srcs = ["gabby.rs"],
+    edition = "2021",
+    deps = ["//src:gabby"],
+)

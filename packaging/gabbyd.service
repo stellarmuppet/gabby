@@ -1,0 +1,20 @@
+[Unit]
+Description=Gabby local agent harness daemon (public protocol gateway + debug UI)
+Documentation=https://github.com/stellarmuppet/gabby
+After=network.target
+
+[Service]
+Type=simple
+Environment=GABBY_HOME=%h/.gabby
+Environment=RUST_LOG=info
+# Hard-fail on stale/newer/uninitialized persona schemas or invalid config
+# before starting listeners (`gabby db upgrade` is the explicit migration path).
+ExecStartPre=%h/.local/bin/gabbyd --check
+ExecStart=%h/.local/bin/gabbyd
+Restart=on-failure
+RestartSec=2
+# Do not stop/restart loom-serve-live.service; Gabby only talks to it over
+# HTTP (http://127.0.0.1:8080) and serves its own protocol on 127.0.0.1:8090.
+
+[Install]
+WantedBy=default.target

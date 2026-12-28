@@ -5,24 +5,31 @@ interaction with a local LLM (`chat` alias via `loom-serve`) and utterance-level
 speech models. It is an owned `stellarmuppet` project, written in Rust as a
 single unified Bazel codebase laid out like a C++ project.
 
-Current status: **M6 compaction + 256K token budgeting** done after **M0
-foundation**, **M1 persona/session store**, **M2 Loom backend + control codec**,
-**M3 utturn input/protocol/debug UI shell**, **M4 turn loop + full debug UI**,
-and **M5 barge-in/cancel/switch/fork** (epic `sw-ec0`, `sw-ec0.1`–`sw-ec0.7`).
-M6 adds pure budget evaluation against exact Loom `input_tokens` (default 256K
-context: soft 80% 209,715 / hard 90% 235,929, configurable output/tool
-headroom 32,768), before-turn/after-commit budget events/logs/statistics,
-soft-threshold cooperative compaction scheduled after the turn commit
-overlapping TTS/playback, hard-budget forced stop-the-world compaction before
-admitting a turn (same turn retried against the compacted blob), admin/test
-`context_compact {mode}` trigger, compaction model turn with separate
-ephemeral instruction + typed `compaction.commit` summary tool, candidate
-`<context-ack/>` verification before commit, atomic archive/snapshot +
-single `compaction` context blob replacement with unchanged system/turn-suffix
-files, checkpoint pin + `RebuildingContext` rebuild fallback, compaction
-non-cancellable/not-bargable semantics with queued utterances waiting,
-queued-group cancellation without affecting compaction, cumulative
-compaction stats/events and UI compaction mode/status. M7 packaging remains.The design snapshot is `docs/design.md`;
+Current status: **M7 packaging, observability/CLI polish, schema-upgrade
+runbook, gabbyd user service, full live utturn smoke** done — all milestones
+**M0–M7** (`sw-ec0.1`–`sw-ec0.8`) complete. Delivered: human-confirmed base
+dependencies (no frameworks) in one unified Bazel/Rust codebase; config/home/
+JSONL logging/CLI; per-persona SQLite store with in-database schema version,
+`gabby db upgrade` backups/migrations, daemon hard-fail, sessions/snapshots/
+history/log v1, utterances/revisions/artifacts, durable queue, fork/bootstrap;
+`LoomBackend` port + HTTP/SSE adapter, logical model aliases, canonical
+history renderer, checkpoints/cache manager + `RebuildingContext`, schema-
+driven streaming control-channel codec, fake Loom fixture, `gabby health`;
+public protocol gateway HTTP/WS/SSE `:8090` + Unix socket, public-protocol
+debug web UI, capture/surface machines, WAV artifacts, quick/quality ASR jobs,
+immutable revisions/selection; turn/context SessionMachine + queue consumption,
+ephemeral prompt assembly, typed tools + structured tool errors, feedback
+catalog/automatic cues, TTS speech actor with live playback, canonical turn
+commit + `<context-ack/>` extension/pin/rebuild; cooperative cancellation
+scopes, interrupt/barge-in half-turn races, finish-turn session switching with
+surface `Switching` transaction, fork/bootstrap/multi-persona; 256K token
+budgeting (exact `input_tokens`, soft 80%/hard 90% + output headroom),
+cooperative/forced/admin compaction with single context blob, archive/snapshot,
+checkpoint rebuild, non-cancellable/not-bargable queue semantics and stats;
+`gabbyd.service` user unit + `scripts/install.sh`, CLI `status`/`log --follow`/
+`watch`/`queue`/`compaction`/`--json`, read-only inspection, schema-upgrade
+runbook + binary fixture test, full live utturn smoke through the running
+service. The design snapshot is `docs/design.md`;
 the canonical design lives in the workspace at
 `/home/stella/media-hub-ws/docs/design/gabby.md`.
 
@@ -33,31 +40,44 @@ cd /home/stella/media-hub-ws/sources/gabby
 ./scripts/ci.sh
 ```
 
-Install/config skeleton:
+Install the user service (only touches Gabby paths; never restarts
+`loom-serve-live.service` or `~/workspace` systemd configs):
 
 ```sh
-# Copy the example config (backend deployment ids/presets live only in config).
-mkdir -p ~/.gabby && chmod 700 ~/.gabby
-cp config.example.toml ~/.gabby/config.toml
+./scripts/install.sh --enable --start   # binaries -> ~/.local/bin, config -> ~/.gabby/config.toml (preserved if present), user unit -> ~/.config/systemd/user/gabbyd.service
+systemctl --user status gabbyd.service
+open http://127.0.0.1:8090/              # debug-quality web UI (public protocol only)
+gabby --home "$HOME/.gabby" status       # human status (--json for agents)
+gabby --home "$HOME/.gabby" health       # persistent Loom alias readiness (:8080)
+```
 
+Manual/foreground usage:
+
+```sh
 ./bazel-bin/bin/gabby --version
 ./bazel-bin/bin/gabbyd --version
-./bazel-bin/bin/gabbyd --check            # validates config/schema, creates private home layout + logs/gabbyd.jsonl
-./bazel-bin/bin/gabbyd                    # run the M3 public protocol gateway (HTTP/WS/SSE :8090 + Unix socket)
-./bazel-bin/bin/gabby status              # human-friendly status (add --json for machines)
+./bazel-bin/bin/gabbyd --check            # validates config/schema, creates private home layout + logs/gabbyd.jsonl (hard-fails exit 2 on stale/newer schema)
+./bazel-bin/bin/gabbyd                    # run the public protocol gateway (HTTP/WS/SSE :8090 + Unix socket)
+./bazel-bin/bin/gabby status              # daemon/config/schema/personas/log/socket status
 ./bazel-bin/bin/gabby --config config.example.toml health  # Loom alias readiness via /v1/status
 ```
 
 `GABBY_HOME` overrides the home directory (default `~/.gabby`), `--home DIR`
 overrides both, and `--config FILE` selects a config file explicitly.
-`gabbyd --check` also verifies every existing persona datastore schema and
-hard-fails (exit 2) on older/uninitialized/unknown-newer schemas without
-auto-upgrading. A plain `gabbyd` invocation starts the M3 gateway listener
-(HTTP/WS/SSE `server.http_listen` default `127.0.0.1:8090`, Unix socket
-`$GABBY_HOME/run/gabbyd.sock`, pid file, structured logs) and stops cleanly on
-SIGINT/SIGTERM. Open `http://127.0.0.1:8090/` for the debug-quality web UI
-shell (public protocol only: personas/sessions, listen/stop/upload capture,
-transcripts/revisions/quality ASR, queue, live events, raw inspector).
+`gabbyd --check` verifies every existing persona datastore schema and
+hard-fails (exit 2) on older/uninitialized/unknown-newer/corrupt schemas
+without auto-upgrading (`gabby db upgrade` is the explicit migration path; see
+`docs/schema-upgrade.md`). A plain `gabbyd` invocation starts the gateway
+listener (HTTP/WS/SSE `server.http_listen` default `127.0.0.1:8090`, Unix
+socket `$GABBY_HOME/run/gabbyd.sock`, pid file, structured logs) and stops
+cleanly on SIGINT/SIGTERM. Open `http://127.0.0.1:8090/` for the debug-quality
+web UI (public protocol only: personas/sessions/fork/bootstrap/switch,
+listen/stop/upload capture, transcripts/revisions/quality ASR, text/turn
+controls, voice/feedback/earcon/silence, TTS WebAudio playback, queue, context
+stats/checkpoint/cache/compaction, daemon log tail, live events, raw inspector).
+CLI observability: `gabby log [--daemon|--persona P --session S] [--follow]`,
+`gabby watch`, `gabby queue`, `gabby compaction` (read-only; see
+`docs/operations.md`).
 
 M1 admin CLI:
 
@@ -152,6 +172,10 @@ Canonical log record schema (`logs/gabbyd.jsonl`, `v: 1`): RFC3339 `ts`,
 - [docs/protocol-gateway.md](docs/protocol-gateway.md) — M3 public protocol
   (HTTP/WS/SSE + Unix socket), SessionView/attach/replay, capture/queue/ASR
   commands, surface/capture state machines, debug web UI
+- [docs/operations.md](docs/operations.md) — install/`gabbyd.service`, defaults,
+  restart rehydration, CLI/observability, logs
+- [docs/schema-upgrade.md](docs/schema-upgrade.md) — schema upgrade runbook and
+  refusal behavior
 - [docs/compaction-budgeting.md](docs/compaction-budgeting.md) — M6 token
   budgeting, cooperative/forced compression transaction, archive/blob/
   checkpoint rebuild, queue/cancel semantics, stats/events/tests/live smoke

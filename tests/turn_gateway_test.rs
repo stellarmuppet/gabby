@@ -10,7 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use gabby::config::{GabbyConfig, GabbyPaths, JsonlLogger, ModelAlias};
 use gabby::daemons::{
     encode_wav_pcm16, serve_http, Gateway, GatewayOptions, COMPACTION_INSTRUCTION,
-    EXTENSION_INSTRUCTION,
+    EXTENSION_INSTRUCTION, EXTENSION_USER_PROMPT,
 };
 use gabby::loom::{CancelToken, FakeChatResponse, FakeLoom, FakeWrite, LoomHttpClient};
 use gabby::protocol::records::SessionEvent;
@@ -679,7 +679,7 @@ async fn turn_text_speak_controls_extension_tts_and_history_exclusion() {
         .collect();
     assert_eq!(chat_requests.len(), 2, "turn + extension ack");
     for req in &chat_requests {
-        assert_eq!(req.header("x-loom-session"), Some("gabby-s1"));
+        assert_eq!(req.header("x-loom-session"), Some("gabby-alice--s1"));
         assert_eq!(req.header("x-loom-checkpoint"), None);
     }
     let first_body = chat_requests[0].json_body();
@@ -725,10 +725,20 @@ async fn turn_text_speak_controls_extension_tts_and_history_exclusion() {
         .iter()
         .map(|m| m["role"].as_str().unwrap())
         .collect();
-    assert_eq!(ext_roles, vec!["system", "user", "assistant", "developer"]);
+    assert_eq!(
+        ext_roles,
+        vec![
+            "system", "user", "assistant", "developer", "developer", "user"
+        ]
+    );
     assert_eq!(ext_messages[1]["content"], "hi");
     assert_eq!(ext_messages[2]["content"], "Hello there");
-    assert_eq!(ext_messages[3]["content"], EXTENSION_INSTRUCTION);
+    assert!(ext_messages[3]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("Control channel (v1):"));
+    assert_eq!(ext_messages[4]["content"], EXTENSION_INSTRUCTION);
+    assert_eq!(ext_messages[5]["content"], EXTENSION_USER_PROMPT);
 
     let token_requests: Vec<_> = requests
         .iter()
@@ -1191,10 +1201,20 @@ async fn extension_failure_falls_back_to_explicit_rebuild() {
         .iter()
         .map(|m| m["role"].as_str().unwrap())
         .collect();
-    assert_eq!(roles, vec!["system", "user", "assistant", "developer"]);
+    assert_eq!(
+        roles,
+        vec![
+            "system", "user", "assistant", "developer", "developer", "user"
+        ]
+    );
     assert_eq!(messages[1]["content"], "extend me");
     assert_eq!(messages[2]["content"], "Committed answer.");
-    assert_eq!(messages[3]["content"], EXTENSION_INSTRUCTION);
+    assert!(messages[3]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("Control channel (v1):"));
+    assert_eq!(messages[4]["content"], EXTENSION_INSTRUCTION);
+    assert_eq!(messages[5]["content"], EXTENSION_USER_PROMPT);
     assert!(!rebuild_body.to_string().contains("not an ack"));
     // Canonical history still has only the single committed turn.
     let history_text = read_history(&srv, "alice", "s1");
@@ -2667,6 +2687,33 @@ async fn m5_fork_at_rev_bootstrap_and_multi_persona_switching() {
     assert_eq!(bob_history.lines().count(), 1);
     assert!(bob_history.contains("bob hello"));
     assert!(!bob_history.contains("boot question"));
+    // Persona-scoped Loom session keys prevent cross-persona collisions for
+    // identical session ids (bob/s1 vs alice/s1).
+    let all_chats: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/v1/chat/completions")
+        .collect();
+    let bob_chat = all_chats
+        .iter()
+        .find(|r| {
+            r.json_body()["messages"]
+                .as_array()
+                .map(|m| m.iter().any(|msg| msg["content"] == "You are Bob."))
+                .unwrap_or(false)
+        })
+        .expect("bob chat request");
+    assert_eq!(bob_chat.header("x-loom-session"), Some("gabby-bob--s1"));
+    let alice_chat = all_chats
+        .iter()
+        .find(|r| {
+            r.json_body()["messages"]
+                .as_array()
+                .map(|m| m.iter().any(|msg| msg["content"] == "You are Gabby."))
+                .unwrap_or(false)
+        })
+        .expect("alice chat request");
+    assert_eq!(alice_chat.header("x-loom-session"), Some("gabby-alice--s1"));
     let alice_view = ws.reattach("alice", "s1-boot").await;
     assert_eq!(alice_view.persona_id, "alice");
     assert_eq!(alice_view.context_rev, 2);

@@ -212,8 +212,13 @@ hardcoded in source; a missing configured voice yields an explicit
   `SessionCacheManager` for M5/later.
 - **Caller-side extension hack**: after `response.final` (TTS already
   overlapping) the runner sends a control-ack request with the committed
-  canonical messages plus a separate ephemeral developer `EXTENSION_INSTRUCTION`
-  (no tools, `enable_thinking:false`, timeout `turn.extension_timeout_ms`).
+  canonical messages plus ephemeral request-only segments: the same v1 line
+  discipline as normal turns (so the model recognizes `<context-ack/>` as a
+  typed control element), a developer `EXTENSION_INSTRUCTION`, and a final
+  user `EXTENSION_USER_PROMPT` (Loom chat validation requires a user query and
+  Qwen models comply most reliably with a final user turn). None of these
+  segments enter canonical history or events. No tools,
+  `enable_thinking:false`, timeout `turn.extension_timeout_ms`.
   The stream must contain exactly one `ControlSignal::ContextAck`, no free
   text/other controls/tool calls. On success the ack is discarded (never
   event/history/UI), the new checkpoint is pinned (`checkpoint.pinned`), and

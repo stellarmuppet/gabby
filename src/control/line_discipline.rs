@@ -14,7 +14,7 @@ pub const LINE_DISCIPLINE_V1: &str = concat!(
     "- <voice id=\"...\" instructions=\"...\" speed=\"...\" seed=\"...\"/>: utterance-level voice override (any subset of attributes; speed 0.25-4.0; seed unsigned integer).\n",
     "- <earcon id=\"...\"/>: play a typed earcon from the catalog.\n",
     "- <feedback id=\"...\" channels=\"spoken|displayed|both\"/>: emit a short typed progress/feedback cue (ephemeral, never in history).\n",
-    "- <context-ack/>: internal acknowledgement for a context-extension turn; respond with only <context-ack/> and nothing user-visible.\n",
+    "- <context-ack/>: internal acknowledgement for a context-extension turn; respond with the single control element <context-ack/>.\n",
     "Control elements are self-closing only; no nested tags, closing tags, or unknown elements/attributes. ",
     "Escape literal markup in text as &lt; and &gt;, and literal ampersands as &amp;. ",
     "Use structured tool calls for complex actions; tool calls are not inline control elements. ",

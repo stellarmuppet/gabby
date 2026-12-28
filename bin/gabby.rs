@@ -19,9 +19,10 @@ use gabby::loom::{LoomBackend, LoomHttpClient};
 use gabby::protocol::records::{HistoryRecord, SessionEvent};
 use gabby::store::{
     BootstrapSeed, BootstrapSessionRequest, ContextRevision, CreateSessionRequest,
-    ForkSessionRequest, NullCheckpointHook, SessionKind, SessionQueueEntry, SessionRecord,
-    SurfaceRecord, TurnRecord, UpgradeReport, create_persona, inspect_persona, list_personas,
-    open_persona, schema_status, upgrade_persona_db,
+    ForkSessionRequest, NullCheckpointHook, PersonaSummary, SessionKind, SessionQueueEntry,
+    SessionRecord, SurfaceRecord, TurnRecord, UpgradeReport, create_persona, inspect_persona,
+    list_personas, open_persona, open_persona_readonly, schema_status, upgrade_persona_db,
+    verify_home_schemas,
 };
 
 const EXIT_OK: i32 = 0;
@@ -95,6 +96,43 @@ enum Commands {
     Session {
         #[command(subcommand)]
         command: SessionCommands,
+    },
+    /// Tail/follow canonical daemon or per-session JSONL logs
+    Log {
+        /// Read the canonical daemon log (default when no session is given)
+        #[arg(long)]
+        daemon: bool,
+        #[arg(long)]
+        persona: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Periodically show status or a session's queue/context diagnostics
+    Watch {
+        #[arg(long)]
+        persona: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value_t = 1000)]
+        interval_ms: u64,
+        #[arg(long)]
+        once: bool,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Offline queue diagnostics for a session (read-only)
+    Queue {
+        persona_id: String,
+        session_id: String,
+    },
+    /// Offline compaction/context diagnostics for a session (read-only)
+    Compaction {
+        persona_id: String,
+        session_id: String,
     },
 }
 
@@ -216,6 +254,11 @@ struct StatusReport {
     loom_endpoint: String,
     aliases: BTreeMap<String, ModelAlias>,
     paths: PathSummary,
+    personas: Vec<PersonaSummary>,
+    schema_ok: bool,
+    schema_error: Option<String>,
+    socket_present: bool,
+    log_bytes: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -248,6 +291,35 @@ fn dispatch(cli: &Cli) -> Result<(), CliFailure> {
         Commands::Db { command } => run_db(cli, command),
         Commands::Persona { command } => run_persona(cli, command),
         Commands::Session { command } => run_session(cli, command),
+        Commands::Log {
+            daemon,
+            persona,
+            session,
+            limit,
+            follow,
+        } => run_log(cli, *daemon, persona.as_deref(), session.as_deref(), *limit, *follow),
+        Commands::Watch {
+            persona,
+            session,
+            interval_ms,
+            once,
+            limit,
+        } => run_watch(
+            cli,
+            persona.as_deref(),
+            session.as_deref(),
+            *interval_ms,
+            *once,
+            *limit,
+        ),
+        Commands::Queue {
+            persona_id,
+            session_id,
+        } => run_queue(cli, persona_id, session_id),
+        Commands::Compaction {
+            persona_id,
+            session_id,
+        } => run_compaction(cli, persona_id, session_id),
     }
 }
 
@@ -299,6 +371,11 @@ fn run_status(cli: &Cli) -> Result<(), CliFailure> {
     } else {
         None
     };
+    let personas = list_personas(&paths).unwrap_or_default();
+    let (schema_ok, schema_error) = match verify_home_schemas(&paths) {
+        Ok(_) => (true, None),
+        Err(err) => (false, Some(err.to_string())),
+    };
     let report = StatusReport {
         version: gabby::VERSION,
         home: paths.home().to_path_buf(),
@@ -319,12 +396,19 @@ fn run_status(cli: &Cli) -> Result<(), CliFailure> {
             pid_file: paths.pid_file(),
             personas_dir: paths.personas_dir(),
         },
+        personas,
+        schema_ok,
+        schema_error,
+        socket_present: paths.socket_path().exists(),
+        log_bytes: std::fs::metadata(paths.daemon_log())
+            .map(|m| m.len())
+            .unwrap_or(0),
     };
 
     if cli.json {
         print_json(&report)?;
     } else {
-        println!("gabby {} (M0 skeleton)", report.version);
+        println!("gabby {}", report.version);
         println!("home: {}", report.home.display());
         match (&report.config_path, report.config_found) {
             (Some(path), true) => println!("config: {} (loaded)", path.display()),
@@ -358,9 +442,37 @@ fn run_status(cli: &Cli) -> Result<(), CliFailure> {
                 );
             }
         }
-        println!("log: {}", report.paths.daemon_log.display());
-        println!("socket: {}", report.paths.socket_path.display());
-        println!("personas: {}", report.paths.personas_dir.display());
+        if let Some(err) = &report.schema_error {
+            println!("schema: INVALID: {err}");
+        } else if report.schema_ok {
+            println!("schema: ok (v{})", gabby::store::SCHEMA_VERSION);
+        }
+        println!(
+            "log: {} ({} bytes)",
+            report.paths.daemon_log.display(),
+            report.log_bytes
+        );
+        println!(
+            "socket: {}{}",
+            report.paths.socket_path.display(),
+            if report.socket_present { " (present)" } else { " (missing)" }
+        );
+        println!("personas dir: {}", report.paths.personas_dir.display());
+        if report.personas.is_empty() {
+            println!("personas: (none)");
+        } else {
+            for persona in &report.personas {
+                println!(
+                    "  {} sessions={} schema={}",
+                    persona.persona_id,
+                    persona.session_count,
+                    persona
+                        .schema_version
+                        .map(|v| format!("v{v}"))
+                        .unwrap_or_else(|| "invalid".to_string())
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -653,7 +765,7 @@ fn run_session(cli: &Cli, command: &SessionCommands) -> Result<(), CliFailure> {
             print_session_record(&record, cli.json)
         }
         SessionCommands::List { persona_id } => {
-            let store = open_persona(&paths, persona_id)?;
+            let store = open_persona_readonly(&paths, persona_id)?;
             let sessions = store.list_sessions()?;
             if cli.json {
                 print_json(&sessions)
@@ -679,7 +791,7 @@ fn run_session(cli: &Cli, command: &SessionCommands) -> Result<(), CliFailure> {
             persona_id,
             session_id,
         } => {
-            let store = open_persona(&paths, persona_id)?;
+            let store = open_persona_readonly(&paths, persona_id)?;
             let session = store.get_session(session_id)?;
             let history = store.read_history(session_id)?;
             let queue = store.list_queue(session_id)?;
@@ -827,5 +939,425 @@ fn run_session(cli: &Cli, command: &SessionCommands) -> Result<(), CliFailure> {
             let record = store.bootstrap_session(req)?;
             print_session_record(&record, cli.json)
         }
+    }
+}
+
+
+fn read_lines(path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .filter(|l| !l.trim().is_empty())
+        .collect()
+}
+
+fn format_log_line(line: &str, json: bool) -> String {
+    if json {
+        return line.to_string();
+    }
+    match serde_json::from_str::<Value>(line) {
+        Ok(value) => {
+            let time = value.get("time").and_then(Value::as_str).unwrap_or("");
+            let level = value
+                .get("level")
+                .or_else(|| value.get("severity"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let event_type = value
+                .get("type")
+                .or_else(|| value.get("event"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let ids = value.get("ids").cloned().unwrap_or(Value::Null);
+            let fields = value
+                .get("fields")
+                .or_else(|| value.get("data"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if value.get("type").is_some() {
+                // Session log event envelope.
+                let rev = value.get("rev").and_then(Value::as_u64).unwrap_or(0);
+                format!("#{rev} {time} {event_type} {fields}")
+            } else {
+                format!("{time} {level} {event_type} ids={ids} fields={fields}")
+            }
+        }
+        Err(_) => line.to_string(),
+    }
+}
+
+fn run_log(
+    cli: &Cli,
+    daemon: bool,
+    persona: Option<&str>,
+    session: Option<&str>,
+    limit: usize,
+    follow: bool,
+) -> Result<(), CliFailure> {
+    let paths = resolve_paths(cli)?;
+    let path = match (daemon, session) {
+        (true, Some(_)) => {
+            return Err(CliFailure::usage(
+                "--daemon and --session are mutually exclusive",
+            ));
+        }
+        (false, Some(session_id)) => {
+            let persona_id = persona.ok_or_else(|| {
+                CliFailure::usage("log --session requires --persona PERSONA")
+            })?;
+            paths.session_log_path(persona_id, session_id)
+        }
+        _ => {
+            if persona.is_some() {
+                return Err(CliFailure::usage("log --persona requires --session SESSION"));
+            }
+            paths.daemon_log()
+        }
+    };
+    if !path.exists() {
+        return Err(CliFailure::runtime(format!(
+            "log file not found: {}",
+            path.display()
+        )));
+    }
+    let initial = read_lines(&path);
+    let start = if limit > 0 {
+        initial.len().saturating_sub(limit)
+    } else {
+        0
+    };
+    for line in &initial[start..] {
+        println!("{}", format_log_line(line, cli.json));
+    }
+    let mut printed = initial.len();
+    if !follow {
+        return Ok(());
+    }
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let lines = read_lines(&path);
+        if lines.len() < printed {
+            printed = lines.len();
+        }
+        if lines.len() > printed {
+            for line in &lines[printed..] {
+                println!("{}", format_log_line(line, cli.json));
+            }
+            printed = lines.len();
+        }
+    }
+}
+
+fn build_watch_session(paths: &GabbyPaths, persona_id: &str, session_id: &str, limit: usize) -> Result<Value, CliFailure> {
+    let store = open_persona_readonly(paths, persona_id)?;
+    let session = store.get_session(session_id)?;
+    let history = store.read_history(session_id)?;
+    let queue = store.list_queue(session_id)?;
+    let revisions = store.list_context_revisions(session_id)?;
+    let turns = store.list_turn_records(session_id)?;
+    let events = store.read_session_events(session_id)?;
+    let mut queue_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in &queue {
+        *queue_counts.entry(entry.state.as_str().to_string()).or_insert(0) += 1;
+    }
+    let active_queue: Vec<&SessionQueueEntry> = queue
+        .iter()
+        .filter(|e| e.state.as_str() == "active")
+        .collect();
+    let last_events: Vec<SessionEvent> = events
+        .iter()
+        .rev()
+        .take(limit)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let schema_ok = verify_home_schemas(paths).is_ok();
+    Ok(serde_json::json!({
+        "persona_id": persona_id,
+        "session_id": session_id,
+        "schema_ok": schema_ok,
+        "session": session,
+        "context_rev": session.context_rev,
+        "history_records": history.len(),
+        "last_history_type": history.last().map(|r| r.kind()),
+        "queue_counts": queue_counts,
+        "active_queue": active_queue,
+        "context_revisions": revisions,
+        "turns": {
+            "total": turns.len(),
+            "running": turns.iter().filter(|t| t.status.as_str() == "running").count(),
+            "completed": turns.iter().filter(|t| t.status.as_str() == "completed").count(),
+            "failed": turns.iter().filter(|t| t.status.as_str() == "failed").count(),
+            "cancelled": turns.iter().filter(|t| t.status.as_str() == "cancelled").count(),
+            "interrupted": turns.iter().filter(|t| t.status.as_str() == "interrupted").count(),
+        },
+        "event_count": events.len(),
+        "last_events": last_events,
+    }))
+}
+
+fn run_watch(
+    cli: &Cli,
+    persona: Option<&str>,
+    session: Option<&str>,
+    interval_ms: u64,
+    once: bool,
+    limit: usize,
+) -> Result<(), CliFailure> {
+    let paths = resolve_paths(cli)?;
+    if session.is_some() && persona.is_none() {
+        return Err(CliFailure::usage(
+            "watch --session requires --persona PERSONA",
+        ));
+    }
+    let loaded = GabbyConfig::load(cli.config.as_deref(), &paths.config_file())
+        .map_err(|e| CliFailure::usage(e.to_string()))?;
+    loop {
+        if let (Some(persona_id), Some(session_id)) = (persona, session) {
+            let value = build_watch_session(&paths, persona_id, session_id, limit)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&value).map_err(|e| CliFailure::runtime(e.to_string()))?);
+            } else {
+                let session = &value["session"];
+                println!(
+                    "persona={persona_id} session={session_id} context_rev={} history={} events={} queue={}",
+                    value["context_rev"],
+                    value["history_records"],
+                    value["event_count"],
+                    value["queue_counts"]
+                );
+                println!(
+                    "display_name={:?} kind={} seed={} checkpoint={}",
+                    session["display_name"],
+                    session["kind"],
+                    session["seed_kind"],
+                    session["loom_checkpoint"]
+                );
+                if let Some(last) = value["last_events"].as_array().and_then(|a| a.last()) {
+                    println!("last_event={}", last);
+                }
+            }
+        } else {
+            let status = build_status_report(&paths, &loaded);
+            if cli.json {
+                println!("{}", serde_json::to_string(&status).map_err(|e| CliFailure::runtime(e.to_string()))?);
+            } else {
+                println!(
+                    "gabby {} daemon={} schema_ok={} personas={} log_bytes={}",
+                    status.version,
+                    status
+                        .daemon
+                        .pid
+                        .map(|p| format!("running pid={p}"))
+                        .unwrap_or_else(|| "stopped".to_string()),
+                    status.schema_ok,
+                    status.personas.len(),
+                    status.log_bytes
+                );
+            }
+        }
+        if once {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(interval_ms.max(50)));
+    }
+}
+
+fn run_queue(cli: &Cli, persona_id: &str, session_id: &str) -> Result<(), CliFailure> {
+    let paths = resolve_paths(cli)?;
+    let store = open_persona_readonly(&paths, persona_id)?;
+    let queue = store.list_queue(session_id)?;
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in &queue {
+        *counts.entry(entry.state.as_str().to_string()).or_insert(0) += 1;
+    }
+    if cli.json {
+        return print_json(&serde_json::json!({
+            "persona_id": persona_id,
+            "session_id": session_id,
+            "counts": counts,
+            "entries": queue,
+        }));
+    }
+    println!("persona: {persona_id} session: {session_id}");
+    println!("queue counts: {counts:?}");
+    for entry in &queue {
+        println!(
+            "  #{} {} state={} kind={} utterance={} entry={} coalesce={} cancel={}",
+            entry.position,
+            entry.entry_id,
+            entry.state.as_str(),
+            entry.kind,
+            entry.utterance_id,
+            entry.entry_id,
+            entry.coalesce_group.as_deref().unwrap_or("-"),
+            entry.cancel_group.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+fn run_compaction(cli: &Cli, persona_id: &str, session_id: &str) -> Result<(), CliFailure> {
+    let paths = resolve_paths(cli)?;
+    let store = open_persona_readonly(&paths, persona_id)?;
+    let session = store.get_session(session_id)?;
+    let history = store.read_history(session_id)?;
+    let revisions = store.list_context_revisions(session_id)?;
+    let events = store.read_session_events(session_id)?;
+    let archives: Vec<String> = std::fs::read_dir(paths.session_archive_dir(persona_id, session_id))
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let compaction_events: Vec<&SessionEvent> = events
+        .iter()
+        .filter(|e| e.event_type.starts_with("context.compaction."))
+        .collect();
+    let scheduled = compaction_events
+        .iter()
+        .filter(|e| e.event_type == "context.compaction.scheduled")
+        .count();
+    let started = compaction_events
+        .iter()
+        .filter(|e| e.event_type == "context.compaction.started")
+        .count();
+    let committed = compaction_events
+        .iter()
+        .filter(|e| e.event_type == "context.compaction.committed")
+        .count();
+    let failed = compaction_events
+        .iter()
+        .filter(|e| e.event_type == "context.compaction.failed")
+        .count();
+    let forced = compaction_events
+        .iter()
+        .filter(|e| {
+            e.event_type == "context.compaction.scheduled" && e.data["kind"] == "forced"
+        })
+        .count();
+    let emergency = compaction_events
+        .iter()
+        .filter(|e| {
+            e.event_type == "context.compaction.scheduled"
+                && e.data["kind"] == "forced"
+                && e.data["trigger"] == "hard_budget"
+        })
+        .count();
+    let last_event = compaction_events.last().cloned().cloned();
+    let summary = match history.last() {
+        Some(HistoryRecord::Compaction { summary_text, metadata, .. }) => Some(serde_json::json!({
+            "summary_chars": summary_text.chars().count(),
+            "summary_blob_bytes": summary_text.len(),
+            "metadata": metadata,
+            "preview": summary_text.chars().take(160).collect::<String>(),
+        })),
+        _ => None,
+    };
+    let compaction_revisions: Vec<&ContextRevision> = revisions
+        .iter()
+        .filter(|r| r.kind.as_str() == "compaction")
+        .collect();
+    let value = serde_json::json!({
+        "persona_id": persona_id,
+        "session_id": session_id,
+        "context_rev": session.context_rev,
+        "loom_checkpoint": session.loom_checkpoint,
+        "last_context_tokens": session.last_context_tokens,
+        "history_records": history.len(),
+        "last_history_type": history.last().map(|r| r.kind()),
+        "current_blob": summary,
+        "compaction_revisions": compaction_revisions,
+        "archives": archives,
+        "counts": {
+            "scheduled": scheduled,
+            "started": started,
+            "committed": committed,
+            "failed": failed,
+            "forced": forced,
+            "emergency": emergency,
+        },
+        "last_compaction_event": last_event,
+    });
+    if cli.json {
+        return print_json(&value);
+    }
+    println!("persona: {persona_id} session: {session_id}");
+    println!(
+        "context_rev={} checkpoint={} tokens={} history_records={} last_history_type={}",
+        session.context_rev,
+        session.loom_checkpoint.as_deref().unwrap_or("-"),
+        session
+            .last_context_tokens
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        history.len(),
+        history
+            .last()
+            .map(|r| r.kind())
+            .unwrap_or("-")
+    );
+    println!(
+        "compaction events: scheduled={scheduled} started={started} committed={committed} failed={failed} forced={forced} emergency={emergency}"
+    );
+    let blob = &value["current_blob"];
+    if !blob.is_null() {
+        println!(
+            "current blob: chars={} bytes={} preview={:?}",
+            blob["summary_chars"], blob["summary_blob_bytes"], blob["preview"]
+        );
+    }
+    println!("archives: {archives:?}");
+    if let Some(last) = value.get("last_compaction_event").filter(|v| !v.is_null()) {
+        println!("last compaction event: {}", last);
+    }
+    Ok(())
+}
+
+fn build_status_report(paths: &GabbyPaths, loaded: &gabby::config::LoadedConfig) -> StatusReport {
+    let config_error = loaded.config.validate().err().map(|e| e.to_string());
+    let config_ok = config_error.is_none();
+    let daemon_error = if config_ok {
+        loaded.config.validate_daemon().err().map(|e| e.to_string())
+    } else {
+        None
+    };
+    let personas = list_personas(paths).unwrap_or_default();
+    let (schema_ok, schema_error) = match verify_home_schemas(paths) {
+        Ok(_) => (true, None),
+        Err(err) => (false, Some(err.to_string())),
+    };
+    StatusReport {
+        version: gabby::VERSION,
+        home: paths.home().to_path_buf(),
+        config_path: loaded.path.clone(),
+        config_found: loaded.file_found,
+        config_valid: config_ok,
+        config_error,
+        daemon_config_valid: config_ok && daemon_error.is_none(),
+        daemon_config_error: daemon_error,
+        daemon: daemon_status(paths),
+        http_listen: loaded.config.server.http_listen.clone(),
+        loom_endpoint: loaded.config.loom.endpoint.clone(),
+        aliases: loaded.config.aliases.clone(),
+        paths: PathSummary {
+            config_file: paths.config_file(),
+            daemon_log: paths.daemon_log(),
+            socket_path: paths.socket_path(),
+            pid_file: paths.pid_file(),
+            personas_dir: paths.personas_dir(),
+        },
+        personas,
+        schema_ok,
+        schema_error,
+        socket_present: paths.socket_path().exists(),
+        log_bytes: std::fs::metadata(paths.daemon_log())
+            .map(|m| m.len())
+            .unwrap_or(0),
     }
 }

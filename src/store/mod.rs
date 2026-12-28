@@ -421,6 +421,58 @@ impl PersonaStore {
     }
 }
 
+/// Open an existing persona datastore read-only for inspection/diagnostics
+/// (hard-fails on missing/older/newer/corrupt schema). Does **not** run crash
+/// recovery, so it is safe to use while the daemon owns active turns/queue
+/// entries. Mutating APIs will fail with SQLite read-only errors.
+pub fn open_persona_readonly(
+    paths: &GabbyPaths,
+    persona_id: &str,
+) -> Result<PersonaStore, StoreError> {
+    validate_id("persona", persona_id)?;
+    let db_path = paths.persona_db(persona_id);
+    if !db_path.exists() {
+        return Err(StoreError::NotFound(format!(
+            "persona database not found: {}",
+            db_path.display()
+        )));
+    }
+    let conn = open_read_only(&db_path)?;
+    let version = schema::read_schema_version(&conn, &db_path)?;
+    match version {
+        Some(v) if v == SCHEMA_VERSION => {
+            schema::verify_applied_migrations(&conn, &db_path, v)?;
+        }
+        Some(v) if v < SCHEMA_VERSION => {
+            return Err(StoreError::SchemaTooOld {
+                path: db_path,
+                found: v,
+                required: SCHEMA_VERSION,
+            });
+        }
+        Some(v) => {
+            return Err(StoreError::SchemaTooNew {
+                path: db_path,
+                found: v,
+                required: SCHEMA_VERSION,
+            });
+        }
+        None => {
+            return Err(StoreError::SchemaTooOld {
+                path: db_path,
+                found: 0,
+                required: SCHEMA_VERSION,
+            });
+        }
+    }
+    Ok(PersonaStore {
+        persona_id: persona_id.to_string(),
+        persona_dir: paths.persona_dir(persona_id),
+        conn: Mutex::new(conn),
+        recovery: RecoveryReport::default(),
+    })
+}
+
 /// Open an existing persona from the home layout (daemon path; hard-fails on
 /// missing/older/newer schema).
 pub fn open_persona(

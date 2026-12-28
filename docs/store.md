@@ -87,6 +87,10 @@ with history sha256/snapshot path/checkpoint/token count/parent rev),
 - Text turns use an immutable `agent_correction` revision with
   `source_model:"user"` and metadata `origin:"user_text"`/`input_kind:"text"`
   (schema v1's revision-kind constraint stays unchanged).
+- `open_persona_readonly(paths, persona_id)` opens a read-only handle with
+  schema/migration verification but **without** crash recovery, for safe CLI/
+  diagnostics inspection while the daemon owns active turns/queue entries
+  (`gabby session show/watch/queue/compaction`, `log` read files directly).
 - Read APIs: `read_history`, `read_history_snapshot`, `read_session_events`,
   `list_context_revisions`, `archive_history_snapshot`.
 - `fork_session`: copies source snapshot(s) up to the chosen `context_rev`

@@ -17,6 +17,12 @@
   health check.
 - [`control-channel.md`](control-channel.md) — M2 versioned control schema and
   innermost streaming control-channel codec.
+- [`operations.md`](operations.md) — install script + `gabbyd.service`
+  user unit, defaults/config aliases, restart/rehydration, CLI/observability
+  (`status`, `log --follow`, `watch`, `queue`, `compaction`, `--json`), logs.
+- [`schema-upgrade.md`](schema-upgrade.md) — in-database version identity,
+  daemon hard-fail refusal (stale/newer/corrupt), `gabby db upgrade` backup/
+  transaction/idempotency runbook, fixture test.
 - [`compaction-budgeting.md`](compaction-budgeting.md) — M6 256K token
   budgeting (exact input_tokens, soft 80%/hard 90% + output headroom),
   cooperative/forced/admin compaction transaction (model summary tool,

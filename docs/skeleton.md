@@ -8,7 +8,8 @@ shell (`sw-ec0.4`), and M4 turn loop + control/tool integration + feedback +
 TTS speech actor + context commit/extension + full debug UI (`sw-ec0.5`), and
 M5 cooperative cancel/interrupt/barge-in + finish-turn switch + fork/bootstrap/
 persona switching (`sw-ec0.6`), and M6 token budgeting + cooperative/forced
-compaction transaction (`sw-ec0.7`).
+compaction transaction (`sw-ec0.7`), and M7 packaging/user service/CLI/schema
+runbook/full live smoke (`sw-ec0.8`).
 
 ## Layout
 
@@ -33,7 +34,9 @@ src/                                      unified Rust library `//src:gabby`
                                           manager, canonical history renderer, SSE parser, fake Loom fixture
   daemons/                                gateway transport, session turn runner, speech actor,
                                           capture/WAV helpers
-bin/                                      `gabbyd` gateway daemon + `gabby` admin/inspection/health CLI
+bin/                                      `gabbyd` gateway daemon + `gabby` admin/inspection/health/log/watch CLI
+packaging/gabbyd.service                  user systemd unit
+scripts/{ci,install}.sh                   CI checks + install-user-service script
 tests/                                    state-machine/store/control/loom/daemons/gateway/turn/M5 tests + skeleton test
 web/                                      debug-quality UI shell (public protocol only: /v1/ws)
 docs/                                     design snapshot, build, state-machines, skeleton notes
@@ -59,7 +62,7 @@ cd /home/stella/media-hub-ws/sources/gabby
 /home/stella/media-hub-ws/programs/hrx-system-tools/bin/bazel test //...
 ```
 
-Expected: `//tests:{skeleton,config,logging,state_machine,store_schema,store_session,store_data,control_codec,loom_render,loom_http,loom_cache,daemons_state,gateway,turn_state,turn_gateway}_test`
+Expected: `//tests:{skeleton,config,logging,state_machine,store_schema,store_session,store_data,control_codec,loom_render,loom_http,loom_cache,daemons_state,gateway,turn_state,turn_gateway,schema_upgrade}_test`
 pass;
 `//bin:gabbyd` and `//bin:gabby` build and report `--version` `0.1.0`. The
 persistent `loom-serve-live.service` on `127.0.0.1:8080` is the local Gabby

@@ -96,5 +96,5 @@ cd /home/stella/media-hub-ws/sources/gabby
 `store_schema_test`, `store_session_test`, `store_data_test`,
 `control_codec_test`, `loom_render_test`, `loom_http_test`,
 `loom_cache_test` in M2, plus `daemons_state_test` and `gateway_test` in M3,
-and `turn_state_test` + `turn_gateway_test` in M4), and smoke-checks both
-binaries' `--version` output.
+`turn_state_test` + `turn_gateway_test` in M4, and `schema_upgrade_test` in
+M7), and smoke-checks both binaries' `--version` output.

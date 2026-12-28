@@ -4,7 +4,7 @@
 
 # Gabby — dedicated real-time agent harness (design draft)
 
-Status: **Draft 0.2 (2026-12-27) — updated with review clarifications; not tasked yet.**
+Status: **Draft 0.2 (2026-12-27) — implemented through milestone M7 (2026-12-28).** See `docs/operations.md`, `docs/schema-upgrade.md`, `docs/turn-loop.md`, `docs/barge-in-switching.md`, `docs/compaction-budgeting.md`, and the canonical workspace design at `/home/stella/media-hub-ws/docs/design/gabby.md`.
 
 Gabby (provisional name; short for Gabrielle) is a dedicated, event-driven
 agent harness for real-time assistant/companion interaction with a local LLM

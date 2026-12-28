@@ -15,7 +15,7 @@ pub mod wav;
 pub use gateway::{
     AsrJobKind, AsrJobStatus, AsrJobView, Gateway, GatewayError, GatewayEvent, GatewayOptions,
 };
-pub use session::{COMPACTION_INSTRUCTION, EXTENSION_INSTRUCTION};
+pub use session::{COMPACTION_INSTRUCTION, EXTENSION_INSTRUCTION, EXTENSION_USER_PROMPT};
 pub use speech::{ResolvedVoice, SpeechActor, SpeechPlan};
 pub use transport::{bind_unix_listener, serve_http, serve_unix};
 pub use wav::{WavError, WavInfo, encode_wav_pcm16, parse_wav_pcm16};

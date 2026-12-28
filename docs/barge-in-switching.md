@@ -97,7 +97,8 @@ store plumbing), `src/daemons/gateway.rs` (command dispatch, surface
   appends one `HistoryRecord::BargeIn { user_text, utterance_id, metadata
   {barge_in_id, utterance_id} }` (not an assistant turn), commits a context
   revision kind `barge_in` with immutable snapshot, emits `barge_in.recorded`,
-  runs the same caller-side `<context-ack/>` extension + checkpoint pin /
+  runs the same caller-side `<context-ack/>` extension (line discipline +
+  extension instruction + final user ack prompt) + checkpoint pin /
   `RebuildingContext` rebuild fallback as a turn, then completes through
   `BargeInCommitted → ExtendingContext → Idle`. Commit failure emits
   `barge_in.failed` + typed `error` and leaves history unchanged. Events:

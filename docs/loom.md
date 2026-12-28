@@ -77,7 +77,11 @@ ends the stream; EOF without `[DONE]` is a protocol error.
 
 ## Cache manager (`SessionCacheManager`)
 
-- Stable session key: `session_key(session_id) = "gabby-<session_id>"`.
+- Stable session key: `session_key(session_id) = "gabby-<session_id>"`. The
+  gateway scopes this per persona by passing `"<persona_id>--<session_id>"`
+  (e.g. `gabby-alice--s1`), and makes checkpoint names/state scoped the same
+  way, so identical session ids in different personas never collide in the
+  deployment-wide Loom namespace.
 - Deterministic last-good checkpoint name: `checkpoint_name(session_id,
   context_rev) = "gabby-<16-hex-sha256(session_id)>-r<rev>"` (valid Loom 1–64
   ASCII name).

@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::config::{LogLevel, now_rfc3339};
 use crate::control::{ControlSignal, FeedbackChannelSelection, VoiceDirective};
 use crate::core::{
-    BudgetLimits, CueChannels, EarconDef, FeedbackCueDef, FeedbackCueRef, HardBudgetReason,
+    BudgetLimits, CueChannels, EarconDef, FeedbackCueDef, FeedbackCueRef,
     OutcomeError, OutcomeKind, ResponseOutcome, SessionMachine, SessionState, StateMachine,
     StepResult, TurnAction, TurnEvent, TurnMachineEnv, builtin_earcons, cue_supports_channels,
     evaluate_budget, find_cue, find_earcon, merge_catalog, validate_final_outcome,
@@ -53,8 +53,14 @@ use crate::store::{
 /// Ephemeral developer instruction appended to the caller-side extension
 /// request. Never persisted in canonical history and never emitted in events.
 pub const EXTENSION_INSTRUCTION: &str =
-    "Context-extension turn: treat the conversation above as the canonical committed context. \
-     Respond with only <context-ack/> and nothing user-visible.";
+    "Context-extension turn: the conversation above is the canonical committed context. \
+     Acknowledge it by replying with the single control element <context-ack/>.";
+
+/// Ephemeral user-role trigger appended to extension/ack requests so chat
+/// templates always have a final user query and the model reliably answers
+/// with the control-only acknowledgement. Never persisted in history/events.
+pub const EXTENSION_USER_PROMPT: &str =
+    "Context-extension turn: acknowledge the canonical committed context above by replying with <context-ack/>.";
 
 /// Ephemeral developer instruction for the compaction turn. Never persisted in
 /// canonical history and never emitted in events.
@@ -212,13 +218,6 @@ fn channels_from_store(channels: FeedbackChannels) -> CueChannels {
     }
 }
 
-fn channels_to_store(channels: CueChannels) -> FeedbackChannels {
-    match channels {
-        CueChannels::Spoken => FeedbackChannels::Spoken,
-        CueChannels::Displayed => FeedbackChannels::Displayed,
-        CueChannels::Both => FeedbackChannels::Both,
-    }
-}
 
 pub(crate) fn load_feedback_catalog(store: &PersonaStore) -> Result<Vec<FeedbackCueDef>, String> {
     let stored = store.list_feedback_cues().map_err(|e| e.to_string())?;
@@ -2239,6 +2238,7 @@ async fn run_turn(
     utterance_id: String,
     cancel: CancelToken,
 ) {
+    #[allow(unused_assignments)]
     let mut final_result: Result<AttemptSuccess, TurnError> = Err(TurnError::new(
         "internal",
         "turn task did not complete",
@@ -2783,7 +2783,7 @@ async fn run_barge_in(
         Err(_) => None,
     };
     let next_rev = base_rev.saturating_add(1);
-    let checkpoint = checkpoint_name(&session_id, next_rev);
+    let checkpoint = checkpoint_name(&cache_scope_id(&persona_id, &session_id), next_rev);
     let mut commit_meta = Map::new();
     commit_meta.insert("barge_in_id".to_string(), json!(barge_in_id));
     commit_meta.insert("utterance_id".to_string(), json!(utterance_id));
@@ -3092,7 +3092,8 @@ fn classify_stream_failure(
     failure: StreamFailure,
 ) -> AttemptFailure {
     if let Some(loom_err) = failure.maybe_loom {
-        if gw.cache.handle_chat_error(session_id, &loom_err, false).is_some() {
+        let scope = cache_scope_id(persona_id, session_id);
+        if gw.cache.handle_chat_error(&scope, &loom_err, false).is_some() {
             drain_cache_events(gw, persona_id, session_id);
             return AttemptFailure::CacheBeforeCommit {
                 error: failure.error,
@@ -3741,11 +3742,13 @@ fn classify_tool_call_ids(turn_id: &str, step: u32, calls: &[LoomToolCall]) -> V
 
 fn resolve_chat_request(
     gw: &Gateway,
+    persona_id: &str,
     session_id: &str,
     context_rev: u64,
     mut request: ChatRequest,
 ) -> ChatRequest {
-    let _route = gw.cache.prepare_request(session_id, context_rev, &mut request);
+    let scope = cache_scope_id(persona_id, session_id);
+    let _route = gw.cache.prepare_request(&scope, context_rev, &mut request);
     // Loom's retained-conversation contract: send the full canonical
     // conversation on every request; X-Loom-Session supplies the retained
     // prefix while X-Loom-Checkpoint is reserved for explicit rewind/fork.
@@ -3794,7 +3797,7 @@ async fn execute_turn_attempt(
         Ok(req) => req,
         Err(err) => return Err(AttemptFailure::Turn(TurnError::new("render_error", err.to_string()))),
     };
-    let request = resolve_chat_request(gw, session_id, context_rev_at_start, request);
+    let request = resolve_chat_request(gw, persona_id, session_id, context_rev_at_start, request);
     let count_request = ChatCountRequest::from(&request);
     let count_deadline = tokio::time::Instant::now() + gw.options.turn_timeout;
     let input_tokens = tokio::select! {
@@ -3929,11 +3932,12 @@ async fn execute_turn_attempt(
     let mut step_index: u32 = 0;
     let mut last_voice: Option<VoiceDirective> = None;
     let mut pending_finish: Option<ResponseOutcome> = None;
+    #[allow(unused_assignments)]
     let mut final_outcome: Option<ResponseOutcome> = None;
     let mut tool_rounds: u32 = 0;
     let mut model_request_count: u32 = 0;
 
-    let outcome = loop {
+    loop {
         if cancel.is_cancelled() {
             return Err(AttemptFailure::Turn(TurnError::cancelled()));
         }
@@ -4099,7 +4103,7 @@ async fn execute_turn_attempt(
             if step.signals.iter().any(|s| matches!(s, ControlSignal::SilentResponse)) {
                 return Err(AttemptFailure::Turn(TurnError::new(
                     "control_outcome_invalid",
-                    "<silent-response/> cannot accompany tool calls",
+                    "silent-response control cannot accompany tool calls",
                 )));
             }
             // Handle intermediate ephemeral controls (feedback/earcon/voice/
@@ -4149,7 +4153,7 @@ async fn execute_turn_attempt(
                         if last_voice.is_some() {
                             return Err(AttemptFailure::Turn(TurnError::new(
                                 "control_outcome_invalid",
-                                "multiple <voice> directives",
+                                "multiple voice directives",
                             )));
                         }
                         last_voice = Some(directive.clone());
@@ -4159,7 +4163,7 @@ async fn execute_turn_attempt(
                     ControlSignal::ContextAck => {
                         return Err(AttemptFailure::Turn(TurnError::new(
                             "control_outcome_invalid",
-                            "unexpected <context-ack/> in a normal turn response",
+                            "unexpected context-ack control in a normal turn response",
                         )));
                     }
                 }
@@ -4474,7 +4478,7 @@ async fn execute_turn_attempt(
         Map::new(),
     ));
     let next_context_rev = context_rev_at_start.saturating_add(1);
-    let checkpoint = checkpoint_name(session_id, next_context_rev);
+    let checkpoint = checkpoint_name(&cache_scope_id(persona_id, session_id), next_context_rev);
     let token_count = input_tokens
         .saturating_add(total_usage.completion_tokens)
         .min(u32::MAX as u64) as u32;
@@ -4812,10 +4816,16 @@ async fn run_ack_request(
         if !text.trim().is_empty() {
             return Err("expected control-only context ack but got free text".to_string());
         }
-        if signals.len() != 1 || !matches!(signals[0], ControlSignal::ContextAck) {
+        if signals.len() != 1 {
             return Err(format!(
-                "expected a single <context-ack/> control signal, got {} signal(s)",
+                "expected a single context-ack control signal, got {} signal(s)",
                 signals.len()
+            ));
+        }
+        if !matches!(signals[0], ControlSignal::ContextAck) {
+            return Err(format!(
+                "expected context-ack control signal, got {}",
+                signals[0].element_name()
             ));
         }
         Ok(())
@@ -4829,6 +4839,7 @@ async fn run_ack_request(
 fn ack_request_for_records(
     gw: &Arc<Gateway>,
     store: &PersonaStore,
+    persona_id: &str,
     session_id: &str,
     records: &[HistoryRecord],
     context_rev: u64,
@@ -4846,19 +4857,19 @@ fn ack_request_for_records(
         None,
     )
     .map_err(|e| e.to_string())?;
+    // Ephemeral request-only extension context: the same v1 line discipline
+    // as normal turns (so the model recognizes <context-ack/> as a typed
+    // control element), the extension instruction, and a final user prompt
+    // (Loom chat validation requires a user query and chat models comply most
+    // reliably with a final user turn). None of these ever enter canonical
+    // history/events.
+    messages.push(ChatMessage::developer(crate::control::line_discipline_text()));
     messages.push(ChatMessage::developer(EXTENSION_INSTRUCTION));
-    // Loom's chat validation requires a user query in the conversation
-    // (compacted contexts contain only a context blob; bootstrap/fork seeds
-    // may also have no committed user turn yet). Add an ephemeral user ack
-    // prompt in that case; it is never persisted in canonical history.
-    if !messages.iter().any(|m| m.role == crate::loom::ChatRole::User) {
-        messages.push(ChatMessage::user(
-            "Acknowledge the context above by responding with only <context-ack/> and nothing user-visible.",
-        ));
-    }
+    messages.push(ChatMessage::user(EXTENSION_USER_PROMPT));
     let mut request = ChatRequest::new("chat", messages);
     request.sampling = sampling_from_config(&gw.config, "chat");
-    let _route = gw.cache.prepare_request(session_id, context_rev, &mut request);
+    let scope = cache_scope_id(persona_id, session_id);
+    let _route = gw.cache.prepare_request(&scope, context_rev, &mut request);
     request.checkpoint = None;
     Ok(request)
 }
@@ -4866,11 +4877,12 @@ fn ack_request_for_records(
 fn canonical_ack_request(
     gw: &Arc<Gateway>,
     store: &PersonaStore,
+    persona_id: &str,
     session_id: &str,
     context_rev: u64,
 ) -> Result<ChatRequest, String> {
     let history = store.read_history(session_id).map_err(|e| e.to_string())?;
-    ack_request_for_records(gw, store, session_id, &history, context_rev)
+    ack_request_for_records(gw, store, persona_id, session_id, &history, context_rev)
 }
 
 async fn run_extension_ack(
@@ -4880,11 +4892,11 @@ async fn run_extension_ack(
     new_context_rev: u64,
 ) -> Result<PinRecord, String> {
     let store = gw.store_arc(persona_id).map_err(|e| e.message)?;
-    let request = canonical_ack_request(gw, &store, session_id, new_context_rev)?;
+    let request = canonical_ack_request(gw, &store, persona_id, session_id, new_context_rev)?;
     run_ack_request(gw, request, gw.options.extension_timeout).await?;
     let pin = gw
         .cache
-        .pin_after_commit(session_id, new_context_rev)
+        .pin_after_commit(&cache_scope_id(persona_id, session_id), new_context_rev)
         .await
         .map_err(|e| format!("{}: {e}", e.kind()))?;
     drain_cache_events(gw, persona_id, session_id);
@@ -4899,20 +4911,27 @@ async fn rebuild_context(
     context_rev: u64,
     reason: &str,
 ) -> Result<PinRecord, String> {
-    gw.cache.mark_rebuilding(session_id, reason);
+    gw.cache.mark_rebuilding(&cache_scope_id(persona_id, session_id), reason);
     drain_cache_events(gw, persona_id, session_id);
     let store = gw.store_arc(persona_id).map_err(|e| e.message)?;
-    let request = canonical_ack_request(gw, &store, session_id, context_rev)?;
+    let request = canonical_ack_request(gw, &store, persona_id, session_id, context_rev)?;
     run_ack_request(gw, request, gw.options.extension_timeout).await?;
     let pin = gw
         .cache
-        .pin_after_commit(session_id, context_rev)
+        .pin_after_commit(&cache_scope_id(persona_id, session_id), context_rev)
         .await
         .map_err(|e| format!("{}: {e}", e.kind()))?;
     drain_cache_events(gw, persona_id, session_id);
     Ok(pin)
 }
 
+
+/// Persona-scoped identifier used for Loom session keys/checkpoint cache
+/// state so identical session ids in different personas never collide inside
+/// the deployment-scoped Loom session/checkpoint namespace.
+pub(crate) fn cache_scope_id(persona_id: &str, session_id: &str) -> String {
+    format!("{persona_id}--{session_id}")
+}
 
 fn budget_limits(gw: &Gateway) -> BudgetLimits {
     let context = &gw.config.context;
@@ -5062,7 +5081,7 @@ async fn complete_attempt_with_budget(
                 );
                 metadata.insert("canonical_tokens".to_string(), json!(tokens));
                 let cache_ready = !matches!(
-                    gw.cache.state(session_id).map(|s| s.status),
+                    gw.cache.state(&cache_scope_id(persona_id, session_id)).map(|s| s.status),
                     Some(crate::loom::CacheStatus::RebuildingContext { .. })
                 );
                 if budget.soft_exceeded && cache_ready {
@@ -5095,6 +5114,7 @@ async fn complete_attempt_with_budget(
 fn build_compaction_request(
     gw: &Arc<Gateway>,
     store: &PersonaStore,
+    persona_id: &str,
     session_id: &str,
     system_text: &str,
     history: &[HistoryRecord],
@@ -5123,7 +5143,9 @@ fn build_compaction_request(
         checkpoint: None,
     };
     let _ = store;
-    let _route = gw.cache.prepare_request(session_id, current_rev, &mut request);
+    let _route = gw
+        .cache
+        .prepare_request(&cache_scope_id(persona_id, session_id), current_rev, &mut request);
     request.checkpoint = None;
     Ok(request)
 }
@@ -5280,6 +5302,7 @@ async fn compaction_transaction_inner(
     let request = build_compaction_request(
         gw,
         &store,
+        persona_id,
         session_id,
         &system_text,
         &history,
@@ -5302,6 +5325,7 @@ async fn compaction_transaction_inner(
     let candidate_ack = ack_request_for_records(
         gw,
         &store,
+        persona_id,
         session_id,
         &candidate_records,
         current_rev,
@@ -5320,7 +5344,7 @@ async fn compaction_transaction_inner(
     .ok();
     let post_tokens_u32 = post_tokens.map(|t| t.min(u32::MAX as u64) as u32);
     let next_rev = current_rev.saturating_add(1);
-    let checkpoint = checkpoint_name(session_id, next_rev);
+    let checkpoint = checkpoint_name(&cache_scope_id(persona_id, session_id), next_rev);
     let mut commit_meta = Map::new();
     commit_meta.insert("kind".to_string(), json!(kind));
     commit_meta.insert("trigger".to_string(), json!(trigger));
@@ -5358,7 +5382,11 @@ async fn compaction_transaction_inner(
     let mut cache_error = None;
     let mut pin_position = None;
     let mut pinned_checkpoint = checkpoint.clone();
-    match gw.cache.pin_after_commit(session_id, revision.context_rev).await {
+    match gw
+        .cache
+        .pin_after_commit(&cache_scope_id(persona_id, session_id), revision.context_rev)
+        .await
+    {
         Ok(pin) => {
             pin_position = pin.position;
             pinned_checkpoint = pin.checkpoint.clone();
@@ -5509,6 +5537,7 @@ fn update_compaction_stats(
     let Ok(mut inner) = gw.lock_inner() else {
         return Value::Null;
     };
+    #[allow(unused_assignments)]
     let mut last_entry: Option<Value> = None;
     match result {
         Ok(res) => {
@@ -5958,17 +5987,17 @@ async fn run_compaction_task(
     .await;
     match result {
         Ok(_res) => {
-            let r = gw.apply_turn_event(&persona_id, &session_id, TurnEvent::CompactionCompleted);
+            let _ = gw.apply_turn_event(&persona_id, &session_id, TurnEvent::CompactionCompleted);
         }
         Err(err) => {
-            let r1 = gw.apply_turn_event(
+            let _ = gw.apply_turn_event(
                 &persona_id,
                 &session_id,
                 TurnEvent::CompactionFailed {
                     reason: format!("compaction failed: {err}"),
                 },
             );
-            let r2 = gw.apply_turn_event(&persona_id, &session_id, TurnEvent::Recover);
+            let _ = gw.apply_turn_event(&persona_id, &session_id, TurnEvent::Recover);
             gw.clear_active_turn(&persona_id, &session_id);
         }
     }

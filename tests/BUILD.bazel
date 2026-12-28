@@ -165,3 +165,20 @@ rust_test(
         "@crates//tokio-tungstenite",
     ],
 )
+
+rust_test(
+    name = "schema_upgrade_test",
+    srcs = ["schema_upgrade_test.rs"],
+    compile_data = ["//:config.example.toml"],
+    data = [
+        "//bin:gabbyd",
+        "//bin:gabby",
+    ],
+    edition = "2021",
+    deps = [
+        "//src:gabby",
+        "@crates//rusqlite",
+        "@crates//serde_json",
+        "@crates//tempfile",
+    ],
+)

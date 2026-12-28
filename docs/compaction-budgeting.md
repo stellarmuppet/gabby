@@ -111,11 +111,12 @@ optional turn correlation), `src/daemons/{session,gateway}.rs`, config
    `HistoryRecord::Compaction { summary_text, metadata {kind, trigger,
    pre_tokens, summary_chars, summary_blob_bytes, archived_from_rev} }` and
    issue a caller-side `<context-ack/>` verification request over the candidate
-   compacted canonical messages (+ `EXTENSION_INSTRUCTION`; when the candidate
-   has no user-role history message — compacted blob-only context — an
-   ephemeral user ack prompt is appended so Loom's "must contain a user query"
-   chat validation is satisfied). Any failure leaves old canonical history
-   untouched and emits `context.compaction.failed`/error.
+   compacted canonical messages plus ephemeral request-only line discipline,
+   `EXTENSION_INSTRUCTION`, and final user `EXTENSION_USER_PROMPT` (Loom chat
+   validation requires a user query; the combination makes Qwen models
+   reliably reply with the typed context-ack control instead of treating it as
+   hidden output or selecting silence). Any failure leaves old canonical
+   history untouched and emits `context.compaction.failed`/error.
 3. **Commit transaction:** exact post-compaction canonical count is measured
    (placeholder user segment for blob-only histories), then
    `store.commit_context_rev(kind=Compaction, records=[single compaction

@@ -951,13 +951,13 @@ impl ResponseOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum OutcomeError {
-    #[error("unexpected <context-ack/> in a normal turn response")]
+    #[error("unexpected context-ack control in a normal turn response")]
     UnexpectedContextAck,
-    #[error("<silent-response/> cannot be combined with free response text")]
+    #[error("silent-response control cannot be combined with free response text")]
     SilentWithText,
-    #[error("response has neither free text nor <silent-response/>")]
+    #[error("response has neither free text nor a silent-response control")]
     EmptyResponse,
-    #[error("multiple <voice> directives in one response")]
+    #[error("multiple voice directives in one response")]
     MultipleVoiceDirectives,
     #[error("invalid voice directive: {0}")]
     InvalidVoice(String),
@@ -1004,7 +1004,7 @@ pub fn validate_final_outcome(
             ControlSignal::SilentResponse => {
                 if silent {
                     return Err(OutcomeError::InvalidFeedback(
-                        "duplicate <silent-response/>".to_string(),
+                        "duplicate silent-response control".to_string(),
                     ));
                 }
                 silent = true;

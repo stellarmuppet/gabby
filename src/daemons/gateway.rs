@@ -1599,7 +1599,9 @@ impl Gateway {
                 };
                 let record = store.get_session(&session).map_err(store_proto_err)?;
                 let revisions = store.list_context_revisions(&session).map_err(store_proto_err)?;
-                let cache_state = self.cache.state(&session);
+                let cache_state = self
+                    .cache
+                    .state(&crate::daemons::session::cache_scope_id(&persona, &session));
                 let runtime = inner.sessions.get(&(persona.clone(), session.clone()));
                 let state_phase = runtime.map(|r| r.state.phase()).unwrap_or("idle");
                 let last_usage = runtime.and_then(|r| r.last_usage.clone());
@@ -1634,7 +1636,7 @@ impl Gateway {
                     "compaction_stats": compaction_stats,
                     "last_usage": last_usage,
                     "cache": cache_state.map(|s| json!({
-                        "session_id": s.session_id,
+                        "session_id": session,
                         "session_key": s.session_key,
                         "context_rev": s.context_rev,
                         "last_good_checkpoint": s.last_good_checkpoint,

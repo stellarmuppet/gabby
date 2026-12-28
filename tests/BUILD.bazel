@@ -11,3 +11,34 @@ rust_test(
     edition = "2021",
     deps = ["//src:gabby"],
 )
+
+rust_test(
+    name = "config_test",
+    srcs = ["config_test.rs"],
+    compile_data = ["//:config.example.toml"],
+    edition = "2021",
+    deps = [
+        "//src:gabby",
+        "@crates//serde_json",
+        "@crates//tempfile",
+    ],
+)
+
+rust_test(
+    name = "logging_test",
+    srcs = ["logging_test.rs"],
+    edition = "2021",
+    deps = [
+        "//src:gabby",
+        "@crates//serde_json",
+        "@crates//tempfile",
+        "@crates//time",
+    ],
+)
+
+rust_test(
+    name = "state_machine_test",
+    srcs = ["state_machine_test.rs"],
+    edition = "2021",
+    deps = ["//src:gabby"],
+)

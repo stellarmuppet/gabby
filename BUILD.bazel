@@ -5,6 +5,8 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files([
     ".bazelversion",
+    "Cargo.Bazel.lock",
     "LICENSE",
     "NOTICE",
+    "config.example.toml",
 ])

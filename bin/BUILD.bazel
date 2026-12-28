@@ -9,12 +9,22 @@ rust_binary(
     name = "gabbyd",
     srcs = ["gabbyd.rs"],
     edition = "2021",
-    deps = ["//src:gabby"],
+    deps = [
+        "//src:gabby",
+        "@crates//clap",
+        "@crates//serde",
+        "@crates//serde_json",
+    ],
 )
 
 rust_binary(
     name = "gabby",
     srcs = ["gabby.rs"],
     edition = "2021",
-    deps = ["//src:gabby"],
+    deps = [
+        "//src:gabby",
+        "@crates//clap",
+        "@crates//serde",
+        "@crates//serde_json",
+    ],
 )

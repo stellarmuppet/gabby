@@ -13,3 +13,38 @@ rust.toolchain(edition = "2021")
 use_repo(rust, "rust_toolchains")
 
 register_toolchains("@rust_toolchains//:all")
+
+# Confirmed base-capability crates only (see docs/build.md). Versions are
+# pinned by Cargo.Bazel.lock / MODULE.bazel.lock. Add crates here in the
+# milestone that first uses them; do not add unused dependencies.
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.spec(
+    package = "serde",
+    version = "1.0.230",
+    features = ["derive"],
+)
+crate.spec(package = "serde_json", version = "1.0.157")
+crate.spec(package = "toml", version = "0.8.23")
+crate.spec(package = "thiserror", version = "2.0.24")
+crate.spec(
+    package = "time",
+    version = "0.3.55",
+    features = ["formatting", "parsing", "serde"],
+)
+crate.spec(package = "tracing", version = "0.1.45")
+crate.spec(
+    package = "tracing-subscriber",
+    version = "0.3.24",
+    features = ["env-filter"],
+)
+crate.spec(
+    package = "clap",
+    version = "4.6.10",
+    features = ["derive"],
+)
+crate.spec(package = "tempfile", version = "3.27.0")
+crate.from_specs(
+    name = "crates",
+    cargo_lockfile = "//:Cargo.Bazel.lock",
+)
+use_repo(crate, "crates")

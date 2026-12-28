@@ -3,6 +3,20 @@
 
 //! Core domain types, explicit state machines, and policies.
 //!
-//! Implementation: milestone M0 (state-machine runtime/trait + exhaustive
-//! tests, config/home layout, CLI skeleton) and later milestones (session,
-//! turn, queue, compaction, surface machines).
+//! State machines are pure synchronous transition functions
+//! ([`StateMachine`]): `step(state, event, env) -> StepResult`. Invalid
+//! event/state pairs and stale correlation ids are explicit typed rejects, not
+//! panics. Every machine is covered by exhaustive state × event edge tests via
+//! [`harness::exhaustive_check`]; see `docs/state-machines.md`.
+//!
+//! [`job::JobMachine`] is the M0 reference machine; later milestones add
+//! session, turn, capture, surface, and gateway machines following the same
+//! pattern, executed by tokio task actors.
+
+pub mod harness;
+pub mod job;
+pub mod state_machine;
+
+pub use harness::{EdgeKind, ExhaustiveReport, exhaustive_check};
+pub use job::{JobAction, JobEvent, JobId, JobMachine, JobReject, JobState};
+pub use state_machine::{StateMachine, StepResult, Transition};

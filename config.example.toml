@@ -1,0 +1,41 @@
+# Gabby example configuration.
+#
+# Copy to $GABBY_HOME/config.toml (default ~/.gabby/config.toml) or pass
+# --config <path> to `gabby` / `gabbyd`. Precise backend deployment ids and
+# presets live only in configuration like this; application code, state
+# machines, and session data refer to the logical aliases below (`chat`,
+# `quick-asr`, `quality-asr`, `tts`).
+
+[server]
+# Public user-agent protocol + debug web UI listen address.
+http_listen = "127.0.0.1:8090"
+
+[loom]
+# Local loom-serve endpoint. Alias entries may override this per alias.
+endpoint = "http://127.0.0.1:8080"
+
+[context]
+# Production Qwen4 context is 256K tokens. Thresholds are fractions of
+# `max_tokens`: soft schedules cooperative compaction after a turn; hard
+# forces stop-the-world compaction before admitting a turn.
+max_tokens = 262144
+soft_ratio = 0.80
+hard_ratio = 0.90
+
+# Logical model aliases. Each maps to a Loom deployment id + preset (+ optional
+# endpoint override and free-form attributes).
+[aliases.chat]
+deployment = "Qwen/Qwen4-35B-A3B"
+preset = "fp8-paged-dflash2"
+
+[aliases.quick-asr]
+deployment = "ibm-granite/granite-speech-5.0-470m-turboctc"
+preset = "default"
+
+[aliases.quality-asr]
+deployment = "Qwen/Qwen3-ASR-1.7B"
+preset = "cold"
+
+[aliases.tts]
+deployment = "Qwen/Qwen3-TTS-12Hz-1.7B"
+preset = "custom"

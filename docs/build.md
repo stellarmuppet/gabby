@@ -1,0 +1,87 @@
+# Build, Bazel wiring, and dependency gate
+
+Gabby is one unified Bazel/Rust project laid out like a C++ project (no Cargo
+workspace or crate farm): `//src:gabby` library, `//bin:gabbyd` and
+`//bin:gabby` binaries, `//tests:*` tests. Build tooling is `rules_rust` 0.76.2
+(bzlmod) with the managed workspace Bazel 9.4.0; `scripts/ci.sh` uses the
+managed tool path when present.
+
+## Dependency gate confirmation (M0, 2026-12-28)
+
+Human confirmation was requested and granted before adding any third-party
+application crate (design §8/§12.8.1). The confirmed policy is **base
+capabilities as dependencies, application behavior ours**:
+
+- Prefer small, auditable, well-maintained base libraries pinned hermetically
+  through Bazel `crate_universe`.
+- Avoid "middleware"/framework dependencies that own application behavior
+  (agent orchestrators, LLM SDKs, workflow/state-machine frameworks,
+  opinionated web backends). Gabby's state machines, protocol, control codec,
+  storage semantics, and turn/context logic stay in our code.
+- Add a confirmed crate in the milestone that first uses it; remove/avoid
+  unused deps. Any crate outside the approved list needs a new human
+  confirmation.
+- `tracing`/`tracing-subscriber` were explicitly included in the confirmation:
+  canonical logs use Gabby's own JSONL schema (serde_json) while records are
+  mirrored to `tracing` for stderr/systemd journal diagnostics.
+
+### Approved base crate list
+
+| Capability | Crates (confirmed) | Status |
+|---|---|---|
+| Serialization / JSON / TOML config | `serde` (derive), `serde_json`, `toml` 0.8 | **Wired in M0** |
+| Typed errors | `thiserror` 2 | **Wired in M0** |
+| Time / RFC3339 timestamps | `time` 0.3 (formatting, parsing, serde) | **Wired in M0** |
+| CLI | `clap` 4 (derive) | **Wired in M0** |
+| Structured logging plumbing | `tracing` 0.1, `tracing-subscriber` 0.3 (env-filter) | **Wired in M0** |
+| Test/dev helpers | `tempfile` 3 | **Wired in M0** |
+| Async runtime / net | `tokio` 1 (rt-multi-thread, net, io-util, sync, time, macros, signal, fs) | Approved for M1+ |
+| SQLite | `rusqlite` (`bundled`) | Approved for M1 |
+| IDs / hashing | `uuid` 1 (v4, serde), `sha2` 0.11 | Approved for M1 |
+| HTTP/SSE client | `reqwest` 0.13 (json, stream, multipart; local HTTP, no TLS) | Approved for M2 |
+| HTTP/WS/SSE server primitives | `hyper` 1, `hyper-util` 0.1, `http-body-util` 0.1, `tokio-tungstenite` 0.30, `futures-util` 0.3, `bytes` 1 | Approved for M3 |
+| Encoding | `base64` 0.23 | Approved for M3 |
+
+No regex crate; no agent/LLM/state-machine/web-framework crates. The existing
+`rules_rust` Bazel module is build tooling, not an application dependency.
+
+## Bazel crate_universe wiring
+
+`MODULE.bazel` declares the crate specs and one hub:
+
+```python
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.spec(package = "serde", version = "1.0.230", features = ["derive"])
+# ...
+crate.from_specs(
+    name = "crates",
+    cargo_lockfile = "//:Cargo.Bazel.lock",
+)
+use_repo(crate, "crates")
+```
+
+- There is deliberately **no `Cargo.toml`**; `Cargo.Bazel.lock` is only
+  crate_universe's Cargo-format lockfile for resolved versions/checksums, and
+  `MODULE.bazel.lock` carries the rendered crate resolution facts.
+- BUILD targets depend on direct hub labels (`@crates//serde`, etc.); only the
+  crates actually used by a target are listed in its `deps`.
+- `.bazelrc` uses `common --lockfile_mode=error`. After changing crate specs,
+  repin explicitly and commit both lockfiles:
+
+  ```sh
+  CARGO_BAZEL_REPIN=true /home/stella/media-hub-ws/programs/hrx-system-tools/bin/bazel \
+      mod deps --lockfile_mode=update
+  ```
+
+- Normal builds/tests/CI never repin; they verify the committed lockfiles.
+
+## Verify
+
+```sh
+cd /home/stella/media-hub-ws/sources/gabby
+./scripts/ci.sh
+```
+
+`scripts/ci.sh` builds `//bin:gabbyd` and `//bin:gabby`, runs `bazel test //...`
+(`skeleton_test`, `config_test`, `logging_test`, `state_machine_test` in M0),
+and smoke-checks both binaries' `--version` output.

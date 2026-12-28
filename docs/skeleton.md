@@ -1,31 +1,38 @@
-# Repository skeleton
+# Repository layout
 
 Created 2026-12-27 as the fresh owned repo `stellarmuppet/gabby`
-(`sources/gabby`). This is the bootstrap skeleton only; feature work is tasked
-in the workspace beads tracker and described by the workspace goal prompt.
+(`sources/gabby`); M0 foundation landed 2026-12-28 (task `sw-ec0.1`).
 
 ## Layout
 
 ```
-MODULE.bazel / .bazelrc / .bazelversion   Bazel bzlmod + rules_rust setup
+MODULE.bazel / .bazelrc / .bazelversion   Bazel bzlmod + rules_rust + crate_universe specs
+Cargo.Bazel.lock                          crate_universe Cargo-format lockfile (no Cargo.toml)
 BUILD.bazel                               root exports
+config.example.toml                       example config with logical model aliases
 src/                                      unified Rust library `//src:gabby`
   lib.rs                                  crate root and module map
-  core/ control/ protocol/ store/ loom/ daemons/ config/
-bin/                                      `gabbyd` daemon + `gabby` CLI binaries
-tests/                                    skeleton test (more state/edge tests per milestone)
+  config/                                 settings (config.toml/aliases), home layout, JSONL logging
+  core/                                   state-machine trait, exhaustive harness, JobMachine
+  control/                                control-channel codec placeholder (M2)
+  protocol/                               public protocol placeholder (M1/M3/M4)
+  store/                                  persona SQLite/files placeholder (M1)
+  loom/                                   LoomBackend port placeholder (M2+)
+  daemons/                                event-driven actors placeholder (M3+)
+bin/                                      `gabbyd` daemon skeleton + `gabby` CLI
+tests/                                    config/logging/state-machine tests + skeleton test
 web/                                      debug-quality UI static skeleton (public protocol only)
-docs/                                     design snapshot + skeleton notes
-scripts/ci.sh                             Bazel test checks (uses workspace tool root)
+docs/                                     design snapshot, build, state-machines, skeleton notes
+scripts/ci.sh                             Bazel build/test + version smoke checks
 ```
 
 The codebase is one unified Rust project built with canonical Bazel Rust rules
 (`rules_rust`), not a Cargo workspace/crate farm. Architectural layering is by
 module/API first; later milestones may split Bazel library targets where it
 enforces boundaries (e.g. `loom` port vs HTTP adapter vs future in-process
-adapter). Third-party crate dependencies are deliberately not added yet: the
-human must confirm dependency additions (base capabilities preferred; avoid
-middleware/framework deps) per design §8/§12.
+adapter). Third-party crates are limited to the confirmed base capability list
+in `docs/build.md`; M0 wires serde/serde_json/toml/thiserror/time/clap/tracing/
+tracing-subscriber/tempfile.
 
 ## Verify
 
@@ -36,6 +43,7 @@ cd /home/stella/media-hub-ws/sources/gabby
 /home/stella/media-hub-ws/programs/hrx-system-tools/bin/bazel test //...
 ```
 
-Expected: `//tests:skeleton_test` passes and `//bin:gabbyd`, `//bin:gabby`
-build. The persistent `loom-serve-live.service` on `127.0.0.1:8080` is the
-local Qwen4/media backend for Gabby; see the workspace design and goal prompt.
+Expected: `//tests:{skeleton,config,logging,state_machine}_test` pass;
+`//bin:gabbyd` and `//bin:gabby` build and report `--version` `0.1.0`. The
+persistent `loom-serve-live.service` on `127.0.0.1:8080` is the local Gabby
+backend; see the workspace design and goal prompt.

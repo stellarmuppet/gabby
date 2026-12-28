@@ -4,7 +4,12 @@
   canonical design during kickoff lives in the workspace at
   `/home/stella/media-hub-ws/docs/design/gabby.md`; sync this copy when design
   updates land.
-- [`skeleton.md`](skeleton.md) — repository skeleton layout and verification.
+- [`build.md`](build.md) — Bazel/crate_universe wiring, dependency gate record
+  (M0 human confirmation), repinning, CI.
+- [`state-machines.md`](state-machines.md) — pure state-machine trait,
+  exhaustive edge-test harness, reference `JobMachine`, and how later
+  machines/actors use the pattern.
+- [`skeleton.md`](skeleton.md) — repository layout and verification.
 
 Workspace goal prompt: `/home/stella/media-hub-ws/docs/goals/gabby.md`.
-Task tracker: workspace beads (epic and child milestones referenced there).
+Task tracker: workspace beads (epic `sw-ec0`, M0–M7 `sw-ec0.1`–`sw-ec0.8`).

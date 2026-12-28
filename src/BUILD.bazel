@@ -8,9 +8,21 @@ package(default_visibility = ["//visibility:public"])
 # One unified Gabby library target laid out by module directories (like a
 # C++ project). Architectural boundaries are module/API rules until separate
 # Bazel targets are introduced by later milestones.
+#
+# Only confirmed base-capability crates from MODULE.bazel are used; see
+# docs/build.md for the dependency gate record.
 rust_library(
     name = "gabby",
     srcs = glob(["**/*.rs"]),
     crate_root = "lib.rs",
     edition = "2021",
+    deps = [
+        "@crates//serde",
+        "@crates//serde_json",
+        "@crates//thiserror",
+        "@crates//time",
+        "@crates//toml",
+        "@crates//tracing",
+        "@crates//tracing-subscriber",
+    ],
 )

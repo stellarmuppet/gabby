@@ -13,10 +13,18 @@
 //! session, turn, capture, surface, and gateway machines following the same
 //! pattern, executed by tokio task actors.
 
+pub mod capture;
 pub mod harness;
 pub mod job;
 pub mod state_machine;
+pub mod surface;
 
+pub use capture::{
+    CaptureAction, CaptureEvent, CaptureMachine, CaptureReject, CaptureState,
+};
 pub use harness::{EdgeKind, ExhaustiveReport, exhaustive_check};
 pub use job::{JobAction, JobEvent, JobId, JobMachine, JobReject, JobState};
 pub use state_machine::{StateMachine, StepResult, Transition};
+pub use surface::{
+    SurfaceAction, SurfaceBindingMachine, SurfaceEvent, SurfaceReject, SurfaceState,
+};

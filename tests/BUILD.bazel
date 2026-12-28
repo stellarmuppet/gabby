@@ -119,3 +119,26 @@ rust_test(
         "@crates//tokio",
     ],
 )
+
+rust_test(
+    name = "daemons_state_test",
+    srcs = ["daemons_state_test.rs"],
+    edition = "2021",
+    deps = ["//src:gabby"],
+)
+
+rust_test(
+    name = "gateway_test",
+    srcs = ["gateway_test.rs"],
+    edition = "2021",
+    deps = [
+        "//src:gabby",
+        "@crates//base64",
+        "@crates//futures-util",
+        "@crates//reqwest",
+        "@crates//serde_json",
+        "@crates//tempfile",
+        "@crates//tokio",
+        "@crates//tokio-tungstenite",
+    ],
+)

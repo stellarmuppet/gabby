@@ -5,18 +5,23 @@ interaction with a local LLM (`chat` alias via `loom-serve`) and utterance-level
 speech models. It is an owned `stellarmuppet` project, written in Rust as a
 single unified Bazel codebase laid out like a C++ project.
 
-Current status: **M2 Loom backend port + control-channel codec** done after
-**M0 foundation** and **M1 persona/session store** (epic `sw-ec0`,
-`sw-ec0.1`–`sw-ec0.3`): M0 dependency gate/config/home/JSONL logging/CLI/daemon
-skeleton/state-machine harness; M1 per-persona SQLite store (in-database schema
-version + `gabby db upgrade`, daemon hard-fail), session files/snapshots,
-history/log v1 records, utterances/revisions/artifacts, durable queue, context
-revisions, fork/bootstrap/checkpoint hooks, crash recovery; M2 `LoomBackend`
-port + HTTP/SSE adapter, logical model alias resolution, canonical history
-renderer, session/checkpoint cache manager with explicit `RebuildingContext`
-recovery, schema-driven streaming control-channel codec (fail-closed, no
-regex), fake Loom fixture, and `gabby health` live readiness check. The design
-snapshot is `docs/design.md`; the canonical design lives in the workspace at
+Current status: **M3 utturn input/protocol/debug UI shell** done after **M0
+foundation**, **M1 persona/session store**, and **M2 Loom backend + control
+codec** (epic `sw-ec0`, `sw-ec0.1`–`sw-ec0.4`): M0 dependency gate/config/home/
+JSONL logging/CLI/state-machine harness; M1 per-persona SQLite store
+(in-database schema version + `gabby db upgrade`, daemon hard-fail), session
+files/snapshots, history/log v1 records, utterances/revisions/artifacts,
+durable queue, context revisions, fork/bootstrap/checkpoint hooks, recovery;
+M2 `LoomBackend` port + HTTP/SSE adapter, logical model aliases, canonical
+history renderer, cache/checkpoint manager with explicit `RebuildingContext`,
+schema-driven streaming control-channel codec, fake Loom fixture, `gabby
+health`; M3 public protocol gateway (HTTP/WS/SSE `:8090` + Unix socket),
+debug-quality web UI shell using only the public protocol, surface binding +
+capture state machines (`utturn` capture/upload → WAV artifact → quick ASR
+`quick-asr`, quality ASR `quality-asr` command), immutable transcript
+revisions/selection, durable queue commands, ASR job state machine/timeouts/
+cancel, live event broadcast/replay. The design snapshot is `docs/design.md`;
+the canonical design lives in the workspace at
 `/home/stella/media-hub-ws/docs/design/gabby.md`.
 
 ## Quick start
@@ -35,7 +40,8 @@ cp config.example.toml ~/.gabby/config.toml
 
 ./bazel-bin/bin/gabby --version
 ./bazel-bin/bin/gabbyd --version
-./bazel-bin/bin/gabbyd --check            # validates config, creates private home layout + logs/gabbyd.jsonl
+./bazel-bin/bin/gabbyd --check            # validates config/schema, creates private home layout + logs/gabbyd.jsonl
+./bazel-bin/bin/gabbyd                    # run the M3 public protocol gateway (HTTP/WS/SSE :8090 + Unix socket)
 ./bazel-bin/bin/gabby status              # human-friendly status (add --json for machines)
 ./bazel-bin/bin/gabby --config config.example.toml health  # Loom alias readiness via /v1/status
 ```
@@ -44,8 +50,12 @@ cp config.example.toml ~/.gabby/config.toml
 overrides both, and `--config FILE` selects a config file explicitly.
 `gabbyd --check` also verifies every existing persona datastore schema and
 hard-fails (exit 2) on older/uninitialized/unknown-newer schemas without
-auto-upgrading; a plain `gabbyd` invocation refuses with exit code 3 in M0/M1
-(network/gateway/session actors arrive in M3+).
+auto-upgrading. A plain `gabbyd` invocation starts the M3 gateway listener
+(HTTP/WS/SSE `server.http_listen` default `127.0.0.1:8090`, Unix socket
+`$GABBY_HOME/run/gabbyd.sock`, pid file, structured logs) and stops cleanly on
+SIGINT/SIGTERM. Open `http://127.0.0.1:8090/` for the debug-quality web UI
+shell (public protocol only: personas/sessions, listen/stop/upload capture,
+transcripts/revisions/quality ASR, queue, live events, raw inspector).
 
 M1 admin CLI:
 
@@ -137,5 +147,8 @@ Canonical log record schema (`logs/gabbyd.jsonl`, `v: 1`): RFC3339 `ts`,
   resolution, cache/checkpoint manager, history renderer, fake fixture, health
 - [docs/control-channel.md](docs/control-channel.md) — versioned v1 control
   schema, streaming decoder, escaping/fail-closed rules, line discipline
+- [docs/protocol-gateway.md](docs/protocol-gateway.md) — M3 public protocol
+  (HTTP/WS/SSE + Unix socket), SessionView/attach/replay, capture/queue/ASR
+  commands, surface/capture state machines, debug web UI
 - [docs/skeleton.md](docs/skeleton.md) — repository layout and verification
 - License: Apache-2.0 (`LICENSE`, `NOTICE`)

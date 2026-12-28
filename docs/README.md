@@ -17,6 +17,9 @@
   health check.
 - [`control-channel.md`](control-channel.md) — M2 versioned control schema and
   innermost streaming control-channel codec.
+- [`protocol-gateway.md`](protocol-gateway.md) — M3 public protocol gateway
+  (HTTP/WS/SSE + Unix socket), capture/queue/ASR commands, state machines,
+  debug web UI shell.
 - [`skeleton.md`](skeleton.md) — repository layout and verification.
 
 Workspace goal prompt: `/home/stella/media-hub-ws/docs/goals/gabby.md`.

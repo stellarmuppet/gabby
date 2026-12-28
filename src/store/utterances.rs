@@ -542,6 +542,62 @@ impl PersonaStore {
         self.get_utterance(&req.utterance_id)
     }
 
+    /// Finalize a draft utterance with stored audio artifact geometry/sha/bytes.
+    pub fn finalize_utterance(
+        &self,
+        utterance_id: &str,
+        audio: &StoredAudio,
+        duration_ms: Option<u32>,
+        sample_rate: Option<u32>,
+        channels: Option<u16>,
+    ) -> Result<UtteranceRecord, StoreError> {
+        let utterance = self.get_utterance(utterance_id)?;
+        if utterance.status != UtteranceStatus::Draft {
+            return Err(StoreError::InvalidState(format!(
+                "utterance {utterance_id} is {:?}, expected draft",
+                utterance.status
+            )));
+        }
+        let now = now_rfc3339();
+        {
+            let guard = self.lock()?;
+            let tx = guard.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE utterances SET audio_path = ?1, audio_sha256 = ?2, audio_bytes = ?3,
+                    duration_ms = ?4, sample_rate = ?5, channels = ?6, status = 'captured', finalized_at = ?7
+                 WHERE utterance_id = ?8",
+                params![
+                    audio.path,
+                    audio.sha256,
+                    audio.bytes as i64,
+                    duration_ms,
+                    sample_rate,
+                    channels,
+                    now,
+                    utterance_id,
+                ],
+            )?;
+            tx.commit()?;
+        }
+        self.append_session_event(
+            &utterance.session_id,
+            "utterance.captured",
+            serde_json::json!({
+                "utterance_id": utterance_id,
+                "session_id": utterance.session_id,
+                "surface_id": utterance.surface_id,
+                "audio_path": audio.path,
+                "audio_sha256": audio.sha256,
+                "audio_bytes": audio.bytes,
+                "duration_ms": duration_ms,
+                "sample_rate": sample_rate,
+                "channels": channels,
+                "status": "captured",
+            }),
+        )?;
+        self.get_utterance(utterance_id)
+    }
+
     pub fn get_utterance(&self, utterance_id: &str) -> Result<UtteranceRecord, StoreError> {
         validate_id("utterance", utterance_id)?;
         let guard = self.lock()?;

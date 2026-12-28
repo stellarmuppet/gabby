@@ -14,11 +14,19 @@ package(default_visibility = ["//visibility:public"])
 rust_library(
     name = "gabby",
     srcs = glob(["**/*.rs"]),
+    compile_data = [
+        "//web:app.js",
+        "//web:index.html",
+    ],
     crate_root = "lib.rs",
     edition = "2021",
     deps = [
         "@crates//base64",
+        "@crates//bytes",
         "@crates//futures-util",
+        "@crates//http-body-util",
+        "@crates//hyper",
+        "@crates//hyper-util",
         "@crates//reqwest",
         "@crates//rusqlite",
         "@crates//serde",
@@ -27,6 +35,7 @@ rust_library(
         "@crates//thiserror",
         "@crates//time",
         "@crates//tokio",
+        "@crates//tokio-tungstenite",
         "@crates//toml",
         "@crates//tracing",
         "@crates//tracing-subscriber",

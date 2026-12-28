@@ -1,17 +1,115 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Gabby debug UI</title>
-  </head>
-  <body>
-    <main>
-      <h1>Gabby debug UI</h1>
-      <p>Initial skeleton. The functional debug-quality web UI will use only
-      the public Gabby protocol and will be implemented in milestones M3/M4.</p>
-      <pre id="status">loading…</pre>
-    </main>
-    <script src="app.js"></script>
-  </body>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gabby Debug Console</title>
+<style>
+  :root { color-scheme: dark; --bg:#11161b; --panel:#182028; --border:#2b3742; --text:#dce6ee; --muted:#8ea3b5; --accent:#4ea8de; --ok:#5ec48a; --warn:#e5b567; --err:#e06c75; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; gap:12px; align-items:center; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--border); position:sticky; top:0; z-index:2; }
+  header h1 { font-size:16px; margin:0; }
+  #conn-status { padding:2px 8px; border-radius:10px; background:#33414d; }
+  #conn-status.ok { background:#234d38; color:var(--ok); }
+  #conn-status.err { background:#4d2328; color:var(--err); }
+  main { display:grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap:12px; padding:12px; }
+  section { background:var(--panel); border:1px solid var(--border); border-radius:6px; padding:10px; min-width:0; }
+  section.wide { grid-column: 1 / -1; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:0 0 8px; }
+  button { background:#243443; color:var(--text); border:1px solid var(--border); border-radius:4px; padding:4px 8px; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button.active { border-color:var(--ok); color:var(--ok); }
+  button:disabled { opacity:.5; cursor:default; }
+  input, select, textarea { background:#0e1318; color:var(--text); border:1px solid var(--border); border-radius:4px; padding:4px 6px; }
+  .row { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin:4px 0; }
+  .list { display:flex; gap:6px; flex-wrap:wrap; }
+  .item { border:1px solid var(--border); border-radius:4px; padding:6px; margin:6px 0; background:#141b22; }
+  .muted { color:var(--muted); }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; }
+  pre { margin:0; white-space:pre-wrap; word-break:break-word; max-height:240px; overflow:auto; background:#0e1318; border:1px solid var(--border); border-radius:4px; padding:6px; }
+  .transcript { font-size:15px; margin:4px 0; }
+  .rev { display:flex; gap:8px; align-items:center; padding:3px 0; border-top:1px dashed var(--border); }
+  .rev.selected { color:var(--ok); }
+  .pill { display:inline-block; padding:1px 6px; border-radius:9px; background:#2c3a47; font-size:11px; color:var(--muted); }
+  #error { color:var(--err); padding:6px 16px; min-height:20px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Gabby Debug Console</h1>
+  <span id="conn-status">disconnected</span>
+  <span id="persona-summary" class="muted"></span>
+  <span id="session-summary" class="muted"></span>
+</header>
+<div id="error"></div>
+<main>
+  <section>
+    <h2>Personas</h2>
+    <div class="row">
+      <input id="new-persona-id" placeholder="persona id">
+      <input id="new-persona-name" placeholder="display name">
+      <button id="create-persona">Create persona</button>
+    </div>
+    <div id="persona-list" class="list"></div>
+  </section>
+
+  <section>
+    <h2>Sessions</h2>
+    <div class="row">
+      <input id="new-session-id" placeholder="session id">
+      <input id="new-session-name" placeholder="display name">
+      <button id="create-session">Create session</button>
+      <button id="refresh">Refresh snapshot</button>
+    </div>
+    <div id="session-list" class="list"></div>
+  </section>
+
+  <section>
+    <h2>Capture / Upload (utturn)</h2>
+    <div class="row">
+      <button id="listen-start">Listen</button>
+      <button id="listen-stop" disabled>Stop &amp; commit</button>
+      <button id="capture-abort" disabled>Abort capture</button>
+      <input id="wav-file" type="file" accept="audio/wav,.wav">
+      <button id="upload-wav">Upload WAV</button>
+    </div>
+    <div id="capture-status" class="muted">Idle</div>
+    <div class="row">
+      <label class="muted">bind surface:</label>
+      <button id="bind-surface">Bind surface web-debug</button>
+      <span id="surface-status" class="muted"></span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Queue</h2>
+    <div class="row">
+      <input id="coalesce-group" placeholder="coalesce group">
+      <button id="queue-coalesce">Coalesce group</button>
+      <input id="cancel-group" placeholder="cancel group">
+      <button id="queue-cancel-group">Cancel group</button>
+      <button id="queue-activate">Activate next</button>
+    </div>
+    <div id="queue-list"></div>
+  </section>
+
+  <section class="wide">
+    <h2>Utterances &amp; Transcript Revisions</h2>
+    <div id="utterance-list"><span class="muted">No utterances in this session yet.</span></div>
+  </section>
+
+  <section>
+    <h2>Live Events</h2>
+    <div id="events-list"><span class="muted">No events yet.</span></div>
+  </section>
+
+  <section>
+    <h2>Raw Protocol Inspector</h2>
+    <pre id="raw-log"></pre>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
 </html>

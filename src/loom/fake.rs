@@ -215,6 +215,7 @@ struct FakeState {
     transcribe_text: String,
     transcribe_timings: Value,
     transcribe_error: Option<(u16, Value)>,
+    transcribe_delay_ms: u64,
     speech_pcm: Vec<u8>,
     speech_error: Option<(u16, Value)>,
     status_deployments: Vec<Value>,
@@ -244,6 +245,7 @@ impl Default for FakeState {
                 "service_realtime_factor": 0.0125
             }),
             transcribe_error: None,
+            transcribe_delay_ms: 0,
             speech_pcm: vec![0u8, 0, 1, 0],
             speech_error: None,
             status_deployments: Vec::new(),
@@ -333,6 +335,10 @@ impl FakeLoom {
 
     pub fn set_transcribe_error(&self, status: u16, body: Value) {
         self.state.lock().unwrap().transcribe_error = Some((status, body));
+    }
+
+    pub fn set_transcribe_delay(&self, delay_ms: u64) {
+        self.state.lock().unwrap().transcribe_delay_ms = delay_ms;
     }
 
     pub fn set_speech_pcm(&self, pcm: Vec<u8>) {
@@ -849,7 +855,11 @@ fn handle_transcription(
     }
     let text = locked.transcribe_text.clone();
     let timings = locked.transcribe_timings.clone();
+    let delay_ms = locked.transcribe_delay_ms;
     drop(locked);
+    if delay_ms > 0 {
+        thread::sleep(Duration::from_millis(delay_ms));
+    }
     let content_type = request
         .headers
         .get("content-type")

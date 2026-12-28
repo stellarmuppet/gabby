@@ -61,7 +61,7 @@ crate.spec(package = "sha2", version = "0.11.3")
 crate.spec(
     package = "tokio",
     version = "1.55.1",
-    features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros", "fs"],
+    features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros", "fs", "signal"],
 )
 crate.spec(
     package = "reqwest",
@@ -76,6 +76,26 @@ crate.spec(
     features = ["sink", "std"],
 )
 crate.spec(package = "base64", version = "0.23.1")
+# M3: public protocol gateway (approved base list: HTTP/WS/SSE server primitives).
+crate.spec(
+    package = "hyper",
+    version = "1.13.1",
+    features = ["http1", "server"],
+)
+crate.spec(
+    package = "hyper-util",
+    version = "0.1.22",
+    default_features = False,
+    features = ["server", "http1", "tokio"],
+)
+crate.spec(package = "http-body-util", version = "0.1.5")
+crate.spec(
+    package = "tokio-tungstenite",
+    version = "0.30.0",
+    default_features = False,
+    features = ["handshake"],
+)
+crate.spec(package = "bytes", version = "1.12.2")
 crate.from_specs(
     name = "crates",
     cargo_lockfile = "//:Cargo.Bazel.lock",

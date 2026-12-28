@@ -40,7 +40,7 @@ capabilities as dependencies, application behavior ours**:
 | Async runtime / net | `tokio` 1 (rt-multi-thread, net, io-util, sync, time, macros, fs) | **Wired in M2** (signal feature for daemon later) |
 | HTTP/SSE client | `reqwest` 0.13 (json, stream, multipart; default-features=false, local HTTP, no TLS) | **Wired in M2** |
 | Streaming helpers | `futures-util` 0.3 (sink, std) | **Wired in M2** (reqwest byte streams) |
-| HTTP/WS/SSE server primitives | `hyper` 1, `hyper-util` 0.1, `http-body-util` 0.1, `tokio-tungstenite` 0.30, `bytes` 1 | Approved for M3 |
+| HTTP/WS/SSE server primitives | `hyper` 1 (http1/server), `hyper-util` 0.1 (server/http1/tokio), `http-body-util` 0.1, `tokio-tungstenite` 0.30 (handshake only, no TLS), `bytes` 1 | **Wired in M3** |
 | Encoding | `base64` 0.23 (also used in M2 for SSE speech audio chunks) | **Wired in M2** |
 
 No regex crate; no agent/LLM/state-machine/web-framework crates. The existing
@@ -68,9 +68,10 @@ use_repo(crate, "crates")
   crates actually used by a target are listed in its `deps`.
 - M0 wired `serde`, `serde_json`, `toml`, `thiserror`, `time`, `tracing`,
   `tracing-subscriber`, `clap`, `tempfile`; M1 added the approved `rusqlite`
-  (bundled SQLite), `uuid`, and `sha2`; M2 added approved `tokio`, `reqwest`
-  (no TLS features), `futures-util`, `base64`, updating both lockfiles each
-  time.
+  (bundled SQLite), `uuid`, and `sha2`; M2 added approved `tokio` (now with
+  `signal`), `reqwest` (no TLS features), `futures-util`, `base64`; M3 added
+  approved `hyper`, `hyper-util`, `http-body-util`, `tokio-tungstenite`
+  (handshake only), and `bytes`, updating both lockfiles each time.
 - `.bazelrc` uses `common --lockfile_mode=error`. After changing crate specs,
   repin explicitly and commit both lockfiles:
 
@@ -92,4 +93,5 @@ cd /home/stella/media-hub-ws/sources/gabby
 (`skeleton_test`, `config_test`, `logging_test`, `state_machine_test`,
 `store_schema_test`, `store_session_test`, `store_data_test`,
 `control_codec_test`, `loom_render_test`, `loom_http_test`,
-`loom_cache_test` in M2), and smoke-checks both binaries' `--version` output.
+`loom_cache_test` in M2, plus `daemons_state_test` and `gateway_test` in M3),
+and smoke-checks both binaries' `--version` output.

@@ -5,11 +5,17 @@ interaction with a local LLM (`chat` alias via `loom-serve`) and utterance-level
 speech models. It is an owned `stellarmuppet` project, written in Rust as a
 single unified Bazel codebase laid out like a C++ project.
 
-Current status: **M0 foundation** (epic `sw-ec0`, task `sw-ec0.1`): dependency
-gate confirmed, config/home layout, canonical JSONL logging, CLI/daemon
-skeleton, and the pure state-machine runtime/trait + exhaustive edge-test
-harness. The design snapshot is `docs/design.md`; the canonical design lives in
-the workspace at `/home/stella/media-hub-ws/docs/design/gabby.md`.
+Current status: **M1 persona/session store** done after **M0 foundation**
+(epic `sw-ec0`, `sw-ec0.1`–`sw-ec0.2`): M0 dependency gate, config/home
+layout, canonical JSONL logging, CLI/daemon skeleton, pure state-machine
+runtime/trait + exhaustive edge-test harness; M1 per-persona SQLite store
+(`persona.db`, in-database schema version + `gabby db upgrade` migrations,
+daemon schema hard-fail), session files/snapshots, history/log v1 records,
+utterances/immutable transcript revisions/audio artifacts, durable
+`session_queue`, context revisions, fork-at-any-rev + context-blob/summary
+bootstrap plumbing, crash recovery, multi-persona CLI. The design snapshot is
+`docs/design.md`; the canonical design lives in the workspace at
+`/home/stella/media-hub-ws/docs/design/gabby.md`.
 
 ## Quick start
 
@@ -33,10 +39,31 @@ cp config.example.toml ~/.gabby/config.toml
 
 `GABBY_HOME` overrides the home directory (default `~/.gabby`), `--home DIR`
 overrides both, and `--config FILE` selects a config file explicitly.
-`gabbyd` validates that all logical aliases (`chat`, `quick-asr`, `quality-asr`,
-`tts`) are mapped in config; a plain `gabbyd` invocation refuses with exit code
-3 in M0 (network/gateway/session services arrive in M3+). `gabby db upgrade`
-and `gabby persona ...` are explicit M1 stubs (exit code 3).
+`gabbyd --check` also verifies every existing persona datastore schema and
+hard-fails (exit 2) on older/uninitialized/unknown-newer schemas without
+auto-upgrading; a plain `gabbyd` invocation refuses with exit code 3 in M0/M1
+(network/gateway/session actors arrive in M3+).
+
+M1 admin CLI:
+
+```sh
+./bazel-bin/bin/gabby persona create alice --display-name Alice
+./bazel-bin/bin/gabby persona list
+./bazel-bin/bin/gabby persona show alice
+./bazel-bin/bin/gabby db status
+./bazel-bin/bin/gabby db upgrade
+./bazel-bin/bin/gabby session create alice s1 --display-name "Chat One" \
+    --system-file system.txt --turn-suffix-file turn_suffix.txt
+./bazel-bin/bin/gabby session list alice
+./bazel-bin/bin/gabby session show alice s1 --json
+./bazel-bin/bin/gabby session fork alice s1 s2 --context-rev 1
+./bazel-bin/bin/gabby session bootstrap alice s3 --seed-file summary.txt \
+    --seed-kind context_blob
+```
+
+Exit codes: 0 ok, 1 runtime/store error, 2 usage/config error (clap usage
+errors also exit 2). See `docs/store.md` for schema/migration/recovery/fork
+semantics.
 
 ## Configuration and home layout
 
@@ -79,6 +106,11 @@ Canonical log record schema (`logs/gabbyd.jsonl`, `v: 1`): RFC3339 `ts`,
 - Pure state machines (`src/core`: `StateMachine`, `StepResult`, exhaustive
   harness, `JobMachine` reference) with typed rejects/actions; tokio actors are
   added in later milestones.
+- Persona/session store (`src/store`): serialized SQLite (`persona.db`, WAL,
+  foreign keys, 0700/0600), in-database schema version + ordered migrations
+  with backup/transaction and daemon hard-fail, atomic private session files,
+  immutable history snapshots, append-only session event ledger (v1 JSONL),
+  fork/bootstrap/checkpoint hooks, durable queue, crash recovery.
 - Confirmed base-capability crates only (see `docs/build.md`); no middleware/
   framework dependencies that own application behavior.
 - Model names live only in config aliases (`chat`, `quick-asr`, `quality-asr`,
@@ -96,5 +128,7 @@ Canonical log record schema (`logs/gabbyd.jsonl`, `v: 1`): RFC3339 `ts`,
   repinning, CI
 - [docs/state-machines.md](docs/state-machines.md) — pure state-machine
   pattern, harness, reference machine
+- [docs/store.md](docs/store.md) — persona/session SQLite schema, migrations,
+  JSONL records, fork/bootstrap/queue/recovery APIs, M1 CLI
 - [docs/skeleton.md](docs/skeleton.md) — repository layout and verification
 - License: Apache-2.0 (`LICENSE`, `NOTICE`)

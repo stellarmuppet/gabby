@@ -43,6 +43,18 @@ crate.spec(
     features = ["derive"],
 )
 crate.spec(package = "tempfile", version = "3.27.0")
+# M1: persona/session store (approved base list: rusqlite, uuid, sha2).
+crate.spec(
+    package = "rusqlite",
+    version = "0.44.0",
+    features = ["bundled"],
+)
+crate.spec(
+    package = "uuid",
+    version = "1.30.0",
+    features = ["v4", "serde"],
+)
+crate.spec(package = "sha2", version = "0.11.3")
 crate.from_specs(
     name = "crates",
     cargo_lockfile = "//:Cargo.Bazel.lock",

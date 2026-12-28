@@ -18,6 +18,7 @@ use gabby::config::{
     GabbyConfig, GabbyPaths, JsonlLogger, LogLevel, LogRecord, init_stderr_tracing,
     resolve_home_from_env,
 };
+use gabby::store::verify_home_schemas;
 
 const EXIT_OK: i32 = 0;
 const EXIT_ERROR: i32 = 1;
@@ -56,6 +57,7 @@ struct CheckReport {
     http_listen: String,
     loom_endpoint: String,
     aliases: Vec<String>,
+    datastores: Vec<String>,
     log_path: PathBuf,
 }
 
@@ -116,6 +118,40 @@ fn run(args: Args) -> i32 {
         return EXIT_ERROR;
     }
 
+    // M1: daemon hard-fails on older/unknown persona datastores (no
+    // auto-upgrade); `gabby db upgrade` is the explicit migration path.
+    let datastores = match verify_home_schemas(&paths) {
+        Ok(list) => list,
+        Err(err) => {
+            let record = LogRecord::new(LogLevel::Error, "gabbyd", "daemon.schema_invalid")
+                .with_field("error", err.to_string());
+            if let Some(code) = log_with(&logger, &record) {
+                return code;
+            }
+            eprintln!("gabbyd: persona datastore schema check failed: {err}");
+            if args.json && args.check {
+                let report = CheckReport {
+                    ok: false,
+                    version: gabby::VERSION,
+                    home: paths.home().to_path_buf(),
+                    config_path: loaded.path,
+                    config_found: loaded.file_found,
+                    error: Some(err.to_string()),
+                    http_listen: loaded.config.server.http_listen.clone(),
+                    loom_endpoint: loaded.config.loom.endpoint.clone(),
+                    aliases: loaded.config.aliases.keys().cloned().collect(),
+                    datastores: Vec::new(),
+                    log_path: paths.daemon_log(),
+                };
+                if let Ok(text) = serde_json::to_string_pretty(&report) {
+                    println!("{text}");
+                }
+            }
+            return EXIT_USAGE;
+        }
+    };
+    let datastore_ids: Vec<String> = datastores.into_iter().map(|(id, _)| id).collect();
+
     let validation = loaded.config.validate_daemon();
     let aliases: Vec<String> = loaded.config.aliases.keys().cloned().collect();
     if let Err(err) = &validation {
@@ -151,6 +187,7 @@ fn run(args: Args) -> i32 {
             http_listen: loaded.config.server.http_listen.clone(),
             loom_endpoint: loaded.config.loom.endpoint.clone(),
             aliases,
+            datastores: datastore_ids,
             log_path: paths.daemon_log(),
         };
         if args.json && args.check {
@@ -173,7 +210,8 @@ fn run(args: Args) -> i32 {
         .with_field("config_found", loaded.file_found)
         .with_field("http_listen", loaded.config.server.http_listen.clone())
         .with_field("loom_endpoint", loaded.config.loom.endpoint.clone())
-        .with_field("aliases", serde_json::json!(aliases.clone()));
+        .with_field("aliases", serde_json::json!(aliases.clone()))
+        .with_field("datastores", serde_json::json!(datastore_ids.clone()));
     if let Some(code) = log_with(&logger, &check_record) {
         return code;
     }
@@ -188,6 +226,7 @@ fn run(args: Args) -> i32 {
         http_listen: loaded.config.server.http_listen.clone(),
         loom_endpoint: loaded.config.loom.endpoint.clone(),
         aliases,
+        datastores: datastore_ids,
         log_path: paths.daemon_log(),
     };
 
@@ -207,6 +246,11 @@ fn run(args: Args) -> i32 {
             println!("http listen: {}", report.http_listen);
             println!("loom endpoint: {}", report.loom_endpoint);
             println!("aliases: {}", report.aliases.join(", "));
+            if report.datastores.is_empty() {
+                println!("datastores: (none)");
+            } else {
+                println!("datastores ok: {}", report.datastores.join(", "));
+            }
         }
         return EXIT_OK;
     }

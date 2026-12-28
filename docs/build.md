@@ -35,9 +35,9 @@ capabilities as dependencies, application behavior ours**:
 | CLI | `clap` 4 (derive) | **Wired in M0** |
 | Structured logging plumbing | `tracing` 0.1, `tracing-subscriber` 0.3 (env-filter) | **Wired in M0** |
 | Test/dev helpers | `tempfile` 3 | **Wired in M0** |
-| Async runtime / net | `tokio` 1 (rt-multi-thread, net, io-util, sync, time, macros, signal, fs) | Approved for M1+ |
-| SQLite | `rusqlite` (`bundled`) | Approved for M1 |
-| IDs / hashing | `uuid` 1 (v4, serde), `sha2` 0.11 | Approved for M1 |
+| SQLite | `rusqlite` (`bundled` builds SQLite via crate_universe build script) | **Wired in M1** |
+| IDs / hashing | `uuid` 1 (v4, serde), `sha2` 0.11 | **Wired in M1** |
+| Async runtime / net | `tokio` 1 (rt-multi-thread, net, io-util, sync, time, macros, signal, fs) | Approved for M3+ (daemon actors/gateway) |
 | HTTP/SSE client | `reqwest` 0.13 (json, stream, multipart; local HTTP, no TLS) | Approved for M2 |
 | HTTP/WS/SSE server primitives | `hyper` 1, `hyper-util` 0.1, `http-body-util` 0.1, `tokio-tungstenite` 0.30, `futures-util` 0.3, `bytes` 1 | Approved for M3 |
 | Encoding | `base64` 0.23 | Approved for M3 |
@@ -65,6 +65,9 @@ use_repo(crate, "crates")
   `MODULE.bazel.lock` carries the rendered crate resolution facts.
 - BUILD targets depend on direct hub labels (`@crates//serde`, etc.); only the
   crates actually used by a target are listed in its `deps`.
+- M0 wired `serde`, `serde_json`, `toml`, `thiserror`, `time`, `tracing`,
+  `tracing-subscriber`, `clap`, `tempfile`; M1 added the approved `rusqlite`
+  (bundled SQLite), `uuid`, and `sha2` specs and updated both lockfiles.
 - `.bazelrc` uses `common --lockfile_mode=error`. After changing crate specs,
   repin explicitly and commit both lockfiles:
 
@@ -83,5 +86,6 @@ cd /home/stella/media-hub-ws/sources/gabby
 ```
 
 `scripts/ci.sh` builds `//bin:gabbyd` and `//bin:gabby`, runs `bazel test //...`
-(`skeleton_test`, `config_test`, `logging_test`, `state_machine_test` in M0),
-and smoke-checks both binaries' `--version` output.
+(`skeleton_test`, `config_test`, `logging_test`, `state_machine_test`,
+`store_schema_test`, `store_session_test`, `store_data_test` in M1), and
+smoke-checks both binaries' `--version` output.

@@ -42,3 +42,38 @@ rust_test(
     edition = "2021",
     deps = ["//src:gabby"],
 )
+
+rust_test(
+    name = "store_schema_test",
+    srcs = ["store_schema_test.rs"],
+    edition = "2021",
+    deps = [
+        "//src:gabby",
+        "@crates//rusqlite",
+        "@crates//serde_json",
+        "@crates//tempfile",
+    ],
+)
+
+rust_test(
+    name = "store_session_test",
+    srcs = ["store_session_test.rs"],
+    edition = "2021",
+    deps = [
+        "//src:gabby",
+        "@crates//serde_json",
+        "@crates//tempfile",
+    ],
+)
+
+rust_test(
+    name = "store_data_test",
+    srcs = ["store_data_test.rs"],
+    edition = "2021",
+    deps = [
+        "//src:gabby",
+        "@crates//rusqlite",
+        "@crates//serde_json",
+        "@crates//tempfile",
+    ],
+)

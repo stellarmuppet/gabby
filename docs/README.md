@@ -9,6 +9,9 @@
 - [`state-machines.md`](state-machines.md) — pure state-machine trait,
   exhaustive edge-test harness, reference `JobMachine`, and how later
   machines/actors use the pattern.
+- [`store.md`](store.md) — M1 persona/session store: SQLite schema,
+  in-database schema version + migrations, history/log v1 records, snapshots,
+  fork/bootstrap/queue/recovery, CLI.
 - [`skeleton.md`](skeleton.md) — repository layout and verification.
 
 Workspace goal prompt: `/home/stella/media-hub-ws/docs/goals/gabby.md`.

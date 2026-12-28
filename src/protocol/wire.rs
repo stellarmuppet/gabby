@@ -246,10 +246,48 @@ pub enum Command {
         cancel_group: Option<String>,
     },
     /// Cooperative cancel request for the active turn (cancellable generation
-    /// or tool job); non-cancellable commit/extension steps finish first.
+    /// or tool job); non-cancellable commit/extension/compaction steps finish
+    /// first. `cancel_queued_group` also cancels queued entries in the active
+    /// utterance's durable cancel group.
     TurnCancel {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel_queued_group: Option<bool>,
+    },
+    /// Interrupt: stop/cancel the active turn's cancellable work and stop
+    /// speech playback; returns an explicit accepted/partial/rejected result.
+    Interrupt {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel_queued_group: Option<bool>,
+    },
+    /// Barge-in with an utterance (typed text, an existing utterance id, or
+    /// uploaded audio). Cancels cancellable in-flight work, interrupts
+    /// playback, and records a preserved `barge_in` half-turn once its
+    /// transcript is ready (before/after commit races are explicit).
+    BargeIn {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        utterance_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_base64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        surface_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_rate: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channels: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel_queued_group: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel_group: Option<String>,
     },
     /// Merged feedback-cue catalog (built-ins + persona overrides/additions).
     FeedbackList,

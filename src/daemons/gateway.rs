@@ -157,17 +157,17 @@ pub struct AsrJobView {
     pub created_at: String,
 }
 
-struct CaptureRuntime {
-    persona_id: String,
-    session_id: String,
-    surface_id: String,
-    owner_conn_id: String,
-    utterance_id: String,
-    temp_path: PathBuf,
-    sample_rate: u32,
-    channels: u16,
-    state: CaptureState,
-    started_at: String,
+pub(crate) struct CaptureRuntime {
+    pub(crate) persona_id: String,
+    pub(crate) session_id: String,
+    pub(crate) surface_id: String,
+    pub(crate) owner_conn_id: String,
+    pub(crate) utterance_id: String,
+    pub(crate) temp_path: PathBuf,
+    pub(crate) sample_rate: u32,
+    pub(crate) channels: u16,
+    pub(crate) state: CaptureState,
+    pub(crate) started_at: String,
 }
 
 pub(crate) struct AsrJobRuntime {
@@ -208,6 +208,24 @@ impl AsrJobRuntime {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PendingBargeIn {
+    pub barge_in_id: String,
+    pub utterance_id: String,
+    pub entry_id: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingSwitch {
+    pub to_session_id: String,
+    pub surface_id: Option<String>,
+    pub source: String,
+    pub command_id: String,
+    pub turn_id: Option<String>,
+    pub conn_id: Option<String>,
+}
+
 pub(crate) struct ActiveTurnRuntime {
     pub turn_id: String,
     pub utterance_id: String,
@@ -222,7 +240,8 @@ pub(crate) struct ActiveTurnRuntime {
 pub(crate) struct SessionRuntime {
     pub state: SessionState,
     pub active_turn: Option<ActiveTurnRuntime>,
-    pub pending_switch: Option<String>,
+    pub pending_switch: Option<PendingSwitch>,
+    pub pending_barge_in: Option<PendingBargeIn>,
     pub feedback_throttle: FeedbackThrottle,
     pub started: Instant,
     pub last_usage: Option<crate::loom::TokenUsage>,
@@ -234,6 +253,7 @@ impl SessionRuntime {
             state: SessionState::Idle,
             active_turn: None,
             pending_switch: None,
+            pending_barge_in: None,
             feedback_throttle: FeedbackThrottle::new(feedback_rate_limit_ms),
             started: Instant::now(),
             last_usage: None,
@@ -249,6 +269,7 @@ pub(crate) struct GatewayInner {
     pub(crate) asr_jobs: HashMap<String, AsrJobRuntime>,
     pub(crate) last_published: HashMap<(String, String), u64>,
     pub(crate) sessions: HashMap<(String, String), SessionRuntime>,
+    pub(crate) connection_switches: HashMap<String, (String, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -326,6 +347,7 @@ impl Gateway {
                 asr_jobs: HashMap::new(),
                 last_published: HashMap::new(),
                 sessions: HashMap::new(),
+                connection_switches: HashMap::new(),
             }),
         }))
     }
@@ -344,6 +366,12 @@ impl Gateway {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<GatewayEvent> {
         self.events_tx.subscribe()
+    }
+
+    /// Connection attachment switch completed by a deferred session.switch.
+    pub(crate) fn take_connection_switch(&self, conn_id: &str) -> Option<(String, String)> {
+        let mut inner = self.lock_inner().ok()?;
+        inner.connection_switches.remove(conn_id)
     }
 
     pub(crate) fn lock_inner(&self) -> Result<MutexGuard<'_, GatewayInner>, ProtocolError> {
@@ -632,7 +660,15 @@ impl Gateway {
                 "session_state": runtime.map(|r| r.state.phase()),
             })
         });
-        let pending_switch = runtime.and_then(|rt| rt.pending_switch.clone());
+        let pending_switch = runtime.and_then(|rt| rt.pending_switch.as_ref().map(|p| p.to_session_id.clone()));
+        let pending_barge_in = runtime.and_then(|rt| rt.pending_barge_in.as_ref()).map(|pb| {
+            json!({
+                "barge_in_id": pb.barge_in_id,
+                "utterance_id": pb.utterance_id,
+                "entry_id": pb.entry_id,
+                "source": pb.source,
+            })
+        });
         Ok(SessionView {
             persona_id: persona_id.to_string(),
             session_id: session_id.to_string(),
@@ -654,6 +690,7 @@ impl Gateway {
             last_context_tokens: session.last_context_tokens,
             pending_switch,
             metadata: session.metadata,
+            pending_barge_in,
         })
     }
 
@@ -1090,23 +1127,35 @@ impl Gateway {
                 let target_persona = persona_id
                     .or_else(|| ctx.persona_id.clone())
                     .ok_or_else(|| proto_err("not_attached", "session.switch requires persona_id or attachment"))?;
+                if let Some(att) = attachment.as_ref() {
+                    if att.session_id != session_id {
+                        let active = {
+                            let inner = self.lock_inner()?;
+                            inner
+                                .sessions
+                                .get(&(att.persona_id.clone(), att.session_id.clone()))
+                                .map(|rt| rt.active_turn.is_some() || !rt.state.is_idle())
+                                .unwrap_or(false)
+                        };
+                        if active {
+                            // Finish the current turn cleanly (or cancel first),
+                            // then apply the surface/connection switch at Idle.
+                            return self.request_session_switch_pending(
+                                &target_persona,
+                                &att.session_id,
+                                &session_id,
+                                surface_id.as_deref(),
+                                Some(conn_id),
+                            );
+                        }
+                    }
+                }
                 let mut inner = self.lock_inner()?;
                 let store = self.open_store_locked(&mut inner, &target_persona)?;
                 store.get_session(&session_id).map_err(store_proto_err)?;
                 let mut publish_sessions = vec![session_id.clone()];
                 if let Some(att) = attachment.as_ref() {
                     if att.session_id != session_id {
-                        if let Some(rt) = inner
-                            .sessions
-                            .get(&(att.persona_id.clone(), att.session_id.clone()))
-                        {
-                            if rt.active_turn.is_some() || !rt.state.is_idle() {
-                                return Err(proto_err(
-                                    "turn_active",
-                                    "current session has an active turn; cancel it or wait before switching",
-                                ));
-                            }
-                        }
                         publish_sessions.push(att.session_id.clone());
                     }
                 }
@@ -1328,12 +1377,58 @@ impl Gateway {
                     cancel_group,
                 )
             }
-            Command::TurnCancel { reason } => {
+            Command::TurnCancel {
+                reason,
+                cancel_queued_group,
+            } => {
                 let (persona, session) = self.ctx_session(&ctx)?;
                 self.request_turn_cancel(
                     &persona,
                     &session,
                     reason.as_deref().unwrap_or("user"),
+                    cancel_queued_group.unwrap_or(false),
+                )
+            }
+            Command::Interrupt {
+                reason,
+                cancel_queued_group,
+            } => {
+                let (persona, session) = self.ctx_session(&ctx)?;
+                self.handle_interrupt(
+                    &persona,
+                    &session,
+                    reason.as_deref().unwrap_or("interrupt"),
+                    cancel_queued_group.unwrap_or(false),
+                )
+            }
+            Command::BargeIn {
+                text,
+                utterance_id,
+                audio_base64,
+                media_type,
+                surface_id,
+                sample_rate,
+                channels,
+                reason,
+                cancel_queued_group,
+                cancel_group,
+            } => {
+                let (persona, session) = self.ctx_session(&ctx)?;
+                self.submit_barge_in(
+                    &persona,
+                    &session,
+                    crate::daemons::session::BargeInInput {
+                        text,
+                        utterance_id,
+                        audio_base64,
+                        media_type,
+                        surface_id,
+                        sample_rate,
+                        channels,
+                        reason,
+                        cancel_queued_group: cancel_queued_group.unwrap_or(false),
+                        cancel_group,
+                    },
                 )
             }
             Command::FeedbackList => {
@@ -1465,7 +1560,14 @@ impl Gateway {
                 let runtime = inner.sessions.get(&(persona.clone(), session.clone()));
                 let state_phase = runtime.map(|r| r.state.phase()).unwrap_or("idle");
                 let last_usage = runtime.and_then(|r| r.last_usage.clone());
-                let pending_switch = runtime.and_then(|r| r.pending_switch.clone());
+                let pending_switch = runtime
+                    .and_then(|r| r.pending_switch.as_ref().map(|p| p.to_session_id.clone()));
+                let pending_barge_in = runtime.and_then(|r| r.pending_barge_in.as_ref().map(|pb| json!({
+                    "barge_in_id": pb.barge_in_id,
+                    "utterance_id": pb.utterance_id,
+                    "entry_id": pb.entry_id,
+                    "source": pb.source,
+                })));
                 serde_json::to_value(json!({
                     "persona_id": persona,
                     "session_id": session,
@@ -1474,6 +1576,7 @@ impl Gateway {
                     "last_context_tokens": record.last_context_tokens,
                     "state_phase": state_phase,
                     "pending_switch": pending_switch,
+                    "pending_barge_in": pending_barge_in,
                     "last_usage": last_usage,
                     "cache": cache_state.map(|s| json!({
                         "session_id": s.session_id,
@@ -1563,6 +1666,13 @@ impl Gateway {
         let mut inner = self.lock_inner()?;
         let store = self.open_store_locked(&mut inner, &persona)?;
         Self::require_surface_bound(&store, surface_id, &session)?;
+        let surface_state = self.surface_state_locked(&mut inner, &store, &persona, surface_id)?;
+        if matches!(surface_state, SurfaceState::Switching { .. }) {
+            return Err(proto_err(
+                "surface_switching",
+                format!("surface {surface_id} is switching sessions; wait for the switch to complete"),
+            ));
+        }
         let surf_key = (persona.clone(), surface_id.to_string());
         if let Some(existing) = inner.surface_capture.get(&surf_key) {
             if inner.captures.contains_key(existing) {
@@ -2205,7 +2315,7 @@ impl Gateway {
         }))
     }
 
-    fn spawn_asr_job_locked(
+    pub(crate) fn spawn_asr_job_locked(
         self: &Arc<Self>,
         inner: &mut GatewayInner,
         persona_id: &str,
@@ -2754,7 +2864,7 @@ impl Gateway {
     }
 
     fn queue_cancel_group(
-        &self,
+        self: &Arc<Self>,
         ctx: &CmdContext,
         cancel_group: &str,
         reason: Option<&str>,
@@ -2768,12 +2878,13 @@ impl Gateway {
             .map_err(store_proto_err)?;
         self.publish_locked(&mut inner, &persona, &session)?;
         drop(inner);
+        self.advance_session(&persona, &session);
         serde_json::to_value(entries)
             .map_err(|e| proto_err("internal", format!("serialize: {e}")))
     }
 
     fn queue_cancel_entry(
-        &self,
+        self: &Arc<Self>,
         ctx: &CmdContext,
         entry_id: &str,
         reason: Option<&str>,
@@ -2788,6 +2899,7 @@ impl Gateway {
         let updated = store.cancel_queue_entry(entry_id, reason).map_err(store_proto_err)?;
         self.publish_locked(&mut inner, &persona, &session)?;
         drop(inner);
+        self.advance_session(&persona, &session);
         serde_json::to_value(updated)
             .map_err(|e| proto_err("internal", format!("serialize: {e}")))
     }

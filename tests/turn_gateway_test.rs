@@ -230,6 +230,26 @@ impl TestWs {
         }
     }
 
+    async fn reattach(&mut self, persona_id: &str, session_id: &str) -> SessionView {
+        let rid = self.next_request_id("attach");
+        let msg = self
+            .request_raw(
+                ClientMessage::Attach {
+                    v: PROTOCOL_VERSION,
+                    request_id: rid.clone(),
+                    persona_id: Some(persona_id.to_string()),
+                    session_id: session_id.to_string(),
+                    since_rev: None,
+                },
+                &rid,
+            )
+            .await;
+        match msg {
+            ServerMessage::Attached { view, .. } => view,
+            other => panic!("expected attached, got {other:?}"),
+        }
+    }
+
     async fn wait_event<F>(&mut self, predicate: F) -> SessionEvent
     where
         F: Fn(&SessionEvent) -> bool,
@@ -414,6 +434,36 @@ fn read_history(srv: &TestServer, persona: &str, session: &str) -> String {
     let store = open_persona(&srv.paths, persona).unwrap();
     let path = store.resolve_path(&format!("sessions/{session}/history.jsonl"));
     std::fs::read_to_string(path).unwrap()
+}
+
+fn read_session_metadata_readonly(paths: &GabbyPaths, persona: &str, session: &str) -> Value {
+    let conn = rusqlite::Connection::open_with_flags(
+        paths.persona_db(persona),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    let raw: String = conn
+        .query_row(
+            "SELECT metadata_json FROM sessions WHERE session_id = ?1",
+            rusqlite::params![session],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+fn read_surface_bound_readonly(paths: &GabbyPaths, persona: &str, surface: &str) -> Option<String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        paths.persona_db(persona),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    conn.query_row(
+        "SELECT bound_session_id FROM surfaces WHERE surface_id = ?1",
+        rusqlite::params![surface],
+        |row| row.get(0),
+    )
+    .unwrap()
 }
 
 fn read_session_log(srv: &TestServer, persona: &str, session: &str) -> String {
@@ -995,7 +1045,7 @@ async fn turn_cancel_is_cooperative_and_rolls_back() {
     .await;
     ws.wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "generating")
         .await;
-    let cancel = ws.command_ok(Command::TurnCancel { reason: Some("test".to_string()) }).await;
+    let cancel = ws.command_ok(Command::TurnCancel { reason: Some("test".to_string()), cancel_queued_group: None }).await;
     assert_eq!(cancel["cancel_requested"], true);
     ws.wait_event(|e| e.event_type == "turn.cancel_requested").await;
     let cancelled = ws.wait_event(|e| e.event_type == "turn.cancelled").await;
@@ -1012,7 +1062,7 @@ async fn turn_cancel_is_cooperative_and_rolls_back() {
     assert_eq!(snap["queue"][0]["state"], "cancelled");
     assert_eq!(read_history(&srv, "alice", "s1"), "");
     // No active turn anymore -> explicit no_active_turn error.
-    let (code, _) = ws.command_err(Command::TurnCancel { reason: None }).await;
+    let (code, _) = ws.command_err(Command::TurnCancel { reason: None, cancel_queued_group: None }).await;
     assert_eq!(code, "no_active_turn");
     // The HTTP stream was dropped, which FakeLoom observes as a disconnect.
     let mut observed = false;
@@ -1458,7 +1508,7 @@ async fn turn_cancel_rejected_during_non_cancellable_extension() {
         .wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "extending_context")
         .await;
     assert_eq!(extending.data["session_phase"], "extending_context");
-    let (code, message) = ws.command_err(Command::TurnCancel { reason: Some("too late".into()) }).await;
+    let (code, message) = ws.command_err(Command::TurnCancel { reason: Some("too late".into()), cancel_queued_group: None }).await;
     assert_eq!(code, "not_cancellable", "message: {message}");
     let snap = ws.command_ok(Command::Snapshot).await;
     assert_eq!(snap["active_turn"]["phase"], "extending_context");
@@ -1466,4 +1516,1158 @@ async fn turn_cancel_rejected_during_non_cancellable_extension() {
     assert!(ws
         .seen_event(|e| e.event_type == "turn.cancelled")
         .is_none());
+}
+
+
+#[tokio::test]
+async fn m5_cancel_scope_cancels_active_and_queued_group_entries() {
+    let fake = FakeLoom::start();
+    fake.push_chat(FakeChatResponse::sse_hold_open(
+        vec![
+            FakeWrite::data_json(&chunk(json!({"role": "assistant"}), None)),
+            FakeWrite::data_json(&chunk(json!({"content": "working"}), None)),
+        ],
+        20,
+    ));
+    fake.push_chat(content_plan(&["After cancel."]));
+    fake.push_chat(ack_plan());
+    let srv = start_gateway(&fake, GatewayOptions::default()).await;
+    let mut ws = TestWs::connect(srv.addr).await;
+    let _ = setup_session(&mut ws, "alice", "s1").await;
+    let a = ws
+        .command_ok(Command::TurnText {
+            text: "first active".to_string(),
+            surface_id: Some("mic".to_string()),
+            coalesce_group: None,
+            cancel_group: Some("g1".to_string()),
+        })
+        .await;
+    let a_utt = a["utterance"]["utterance_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "generating")
+        .await;
+    let b = ws
+        .command_ok(Command::TurnText {
+            text: "queued same group".to_string(),
+            surface_id: Some("mic".to_string()),
+            coalesce_group: None,
+            cancel_group: Some("g1".to_string()),
+        })
+        .await;
+    let b_utt = b["utterance"]["utterance_id"].as_str().unwrap().to_string();
+    let b_entry = b["queue_entry"]["entry_id"].as_str().unwrap().to_string();
+    let snap = ws.command_ok(Command::Snapshot).await;
+    let states: Vec<(&str, &str)> = snap["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| (q["state"].as_str().unwrap(), q["utterance_id"].as_str().unwrap()))
+        .collect();
+    assert!(states.contains(&("active", a_utt.as_str())));
+    assert!(states.contains(&("queued", b_utt.as_str())));
+
+    let cancel = ws
+        .command_ok(Command::TurnCancel {
+            reason: Some("stop scope".to_string()),
+            cancel_queued_group: Some(true),
+        })
+        .await;
+    assert_eq!(cancel["accepted"], true);
+    assert_eq!(cancel["cancelled"], true);
+    assert_eq!(cancel["partial"], false);
+    assert_eq!(cancel["cancel_requested"], true);
+    let entries = cancel["cancelled_queue_entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["entry_id"], b_entry);
+    assert_eq!(entries[0]["utterance_id"], b_utt);
+    assert_eq!(entries[0]["state"], "cancelled");
+
+    let requested = ws.wait_event(|e| e.event_type == "turn.cancel_requested").await;
+    assert_eq!(requested.data["already_cancelling"], false);
+    let scope = ws.wait_event(|e| e.event_type == "turn.cancel_scope").await;
+    assert_eq!(scope.data["cancel_group"], "g1");
+    assert_eq!(scope.data["cancelled_entry_ids"][0], b_entry);
+    ws.wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "cancelling")
+        .await;
+    let cancelled_b = ws
+        .wait_event(|e| e.event_type == "utterance.cancelled" && e.data["utterance_id"] == b_utt)
+        .await;
+    assert_eq!(cancelled_b.data["cancel_group"], "g1");
+    let cancelled_turn = ws.wait_event(|e| e.event_type == "turn.cancelled").await;
+    assert_eq!(cancelled_turn.data["status"], "cancelled");
+    let error = ws
+        .wait_event(|e| e.event_type == "error" && e.data["code"] == "turn_cancelled")
+        .await;
+    assert_eq!(error.data["cancelled"], true);
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert!(snap["active_turn"].is_null());
+    assert_eq!(snap["context_rev"], 0);
+    for q in snap["queue"].as_array().unwrap() {
+        assert_eq!(q["state"], "cancelled");
+    }
+    assert_eq!(read_history(&srv, "alice", "s1"), "");
+    // The cancelled queued entry must never start a model request; the next
+    // fresh text turn consumes the next plan and succeeds.
+    let c = ws
+        .command_ok(Command::TurnText {
+            text: "try again".to_string(),
+            surface_id: Some("mic".to_string()),
+            coalesce_group: None,
+            cancel_group: None,
+        })
+        .await;
+    assert_eq!(c["revision"]["text"], "try again");
+    let final_ev = ws
+        .wait_event(|e| e.event_type == "response.final" && e.data["outcome"]["text"] == "After cancel.")
+        .await;
+    let turn_id = final_ev.data["turn_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == turn_id)
+        .await;
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["context_rev"], 1);
+    let history_text = read_history(&srv, "alice", "s1");
+    assert_eq!(history_text.lines().count(), 1);
+    assert!(history_text.contains("try again"));
+    assert!(!history_text.contains("queued same group"));
+}
+
+#[tokio::test]
+async fn m5_interrupt_partial_during_extension_and_idle_playback_options() {
+    let fake = FakeLoom::start();
+    fake.set_speech_pcm(vec![1u8, 0, 2, 0, 3, 0]);
+    fake.set_speech_delay(300);
+    fake.push_chat(content_plan(&["Speaking while extending."]));
+    fake.push_chat(delayed_plan("<context-ack/>", 300));
+    let srv = start_gateway(&fake, GatewayOptions::default()).await;
+    let mut ws = TestWs::connect(srv.addr).await;
+    let _ = setup_session(&mut ws, "alice", "s1").await;
+
+    // Idle interrupt: explicit rejected/no-op result + event, no playback.
+    let idle_interrupt = ws
+        .command_ok(Command::Interrupt {
+            reason: Some("nothing active".to_string()),
+            cancel_queued_group: None,
+        })
+        .await;
+    assert_eq!(idle_interrupt["accepted"], false);
+    assert_eq!(idle_interrupt["partial"], false);
+    assert_eq!(idle_interrupt["cancelled"], false);
+    assert_eq!(idle_interrupt["reason"], "no_active_turn");
+    assert_eq!(idle_interrupt["playback_interrupted"], 0);
+
+    ws.command_ok(Command::TurnText {
+        text: "say then extend".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    ws.wait_event(|e| e.event_type == "response.final").await;
+    ws.wait_event(|e| e.event_type == "playback.started" && e.data["kind"] == "response")
+        .await;
+    ws.wait_event(|e| e.event_type == "context.committed" && e.data["context_rev"] == 1)
+        .await;
+    ws.wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "extending_context")
+        .await;
+    // Non-cancellable extension: interrupt is explicit partial, stops speech.
+    let partial = ws
+        .command_ok(Command::Interrupt {
+            reason: Some("stop talking".to_string()),
+            cancel_queued_group: None,
+        })
+        .await;
+    assert_eq!(partial["accepted"], false);
+    assert_eq!(partial["partial"], true);
+    assert_eq!(partial["cancelled"], false);
+    assert!(partial["reason"]
+        .as_str()
+        .unwrap()
+        .contains("not_cancellable:extending_context"));
+    assert_eq!(partial["playback_interrupted"], 1);
+    ws.wait_event(|e| {
+        e.event_type == "playback.interrupted" && e.data["kind"] == "response"
+    })
+    .await;
+    let interrupt_event = ws
+        .wait_event(|e| e.event_type == "interrupt.requested" && e.data["partial"] == true)
+        .await;
+    assert_eq!(interrupt_event.data["playback_interrupted"], 1);
+    // Turn still finishes commit+extension cleanly; no turn.cancelled.
+    let turn_completed = ws.wait_event(|e| e.event_type == "turn.completed").await;
+    assert_eq!(turn_completed.data["status"], "completed");
+    assert!(ws.seen_event(|e| e.event_type == "turn.cancelled").is_none());
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["context_rev"], 1);
+    assert!(snap["active_turn"].is_null());
+    assert_eq!(read_history(&srv, "alice", "s1").lines().count(), 1);
+}
+
+#[tokio::test]
+async fn m5_interrupt_during_idle_playback_stops_speech() {
+    let fake = FakeLoom::start();
+    fake.set_speech_pcm(vec![4u8, 0, 5, 0, 6, 0]);
+    fake.set_speech_delay(300);
+    fake.push_chat(content_plan(&["Long speech."]));
+    fake.push_chat(ack_plan());
+    let srv = start_gateway(&fake, GatewayOptions::default()).await;
+    let mut ws = TestWs::connect(srv.addr).await;
+    let _ = setup_session(&mut ws, "alice", "s1").await;
+    ws.command_ok(Command::TurnText {
+        text: "talk".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    let final_ev = ws.wait_event(|e| e.event_type == "response.final").await;
+    let turn_id = final_ev.data["turn_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == turn_id)
+        .await;
+    ws.wait_event(|e| e.event_type == "playback.started" && e.data["kind"] == "response")
+        .await;
+    let result = ws
+        .command_ok(Command::Interrupt {
+            reason: Some("shh".to_string()),
+            cancel_queued_group: None,
+        })
+        .await;
+    assert_eq!(result["accepted"], false);
+    assert_eq!(result["partial"], false);
+    assert_eq!(result["reason"], "no_active_turn");
+    assert_eq!(result["playback_interrupted"], 1);
+    ws.wait_event(|e| {
+        e.event_type == "playback.interrupted" && e.data["kind"] == "response"
+    })
+    .await;
+    assert!(ws
+        .seen_event(|e| e.event_type == "playback.finished" && e.data["kind"] == "response")
+        .is_none());
+}
+
+#[tokio::test]
+async fn m5_barge_in_text_during_generation_cancels_and_records_half_turn() {
+    let fake = FakeLoom::start();
+    fake.push_chat(FakeChatResponse::sse_hold_open(
+        vec![
+            FakeWrite::data_json(&chunk(json!({"role": "assistant"}), None)),
+            FakeWrite::data_json(&chunk(json!({"content": "partial"}), None)),
+        ],
+        20,
+    ));
+    fake.push_chat(ack_plan()); // extension ack for barge-in record
+    fake.push_chat(content_plan(&["Next reply."]));
+    fake.push_chat(ack_plan()); // extension ack for next turn
+    let srv = start_gateway(&fake, GatewayOptions::default()).await;
+    let mut ws = TestWs::connect(srv.addr).await;
+    let _ = setup_session(&mut ws, "alice", "s1").await;
+    ws.command_ok(Command::TurnText {
+        text: "first question".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    ws.wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "generating")
+        .await;
+    let barge = ws
+        .command_ok(Command::BargeIn {
+            text: Some("actually wait".to_string()),
+            utterance_id: None,
+            audio_base64: None,
+            media_type: None,
+            surface_id: Some("mic".to_string()),
+            sample_rate: None,
+            channels: None,
+            reason: Some("user interrupted".to_string()),
+            cancel_queued_group: Some(false),
+            cancel_group: None,
+        })
+        .await;
+    assert_eq!(barge["source"], "text");
+    assert_eq!(barge["cancel_requested"], true);
+    assert_eq!(barge["commit_race"], "pre_commit_cancel");
+    assert_eq!(barge["queued_after_commit"], false);
+    assert_eq!(barge["transcript_ready"], true);
+    let barge_in_id = barge["barge_in_id"].as_str().unwrap().to_string();
+    let requested = ws.wait_event(|e| e.event_type == "barge_in.requested").await;
+    assert_eq!(requested.data["barge_in_id"], barge_in_id);
+    ws.wait_event(|e| e.event_type == "turn.cancelled").await;
+    ws.wait_event(|e| e.event_type == "barge_in.started" && e.data["barge_in_id"] == barge_in_id)
+        .await;
+    let recorded = ws
+        .wait_event(|e| e.event_type == "barge_in.recorded" && e.data["barge_in_id"] == barge_in_id)
+        .await;
+    assert_eq!(recorded.data["context_rev"], 1);
+    assert_eq!(recorded.data["user_text"], "actually wait");
+    ws.wait_event(|e| {
+        e.event_type == "checkpoint.pinned"
+            && e.data.get("barge_in_id").and_then(Value::as_str) == Some(barge_in_id.as_str())
+    })
+    .await;
+    ws.wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "idle" && e.data["turn_id"] == barge_in_id)
+        .await;
+    assert!(ws.seen_event(|e| e.event_type == "response.final").is_none());
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["context_rev"], 1);
+    assert!(snap["active_turn"].is_null());
+    assert!(snap["pending_barge_in"].is_null());
+    let history_text = read_history(&srv, "alice", "s1");
+    assert_eq!(history_text.lines().count(), 1);
+    let record: Value = serde_json::from_str(history_text.lines().next().unwrap()).unwrap();
+    assert_eq!(record["type"], "barge_in");
+    assert_eq!(record["user_text"], "actually wait");
+    assert!(record.get("assistant").is_none());
+    assert!(!history_text.contains("partial"));
+    let barge_entry_id = barge["entry_id"].as_str().unwrap();
+    let entry = snap["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["entry_id"] == barge_entry_id)
+        .unwrap();
+    assert_eq!(entry["state"], "cancelled");
+    assert_eq!(entry["metadata"]["cancel_reason"], "barge_in_recorded");
+    let revisions = ws
+        .command_ok(Command::ContextStats {})
+        .await;
+    assert_eq!(revisions["context_revisions"][0]["kind"], "barge_in");
+
+    // Fake Loom observed the cancelled HTTP stream.
+    let mut observed = false;
+    for _ in 0..100 {
+        if fake.cancel_observed() {
+            observed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(observed);
+    // Next normal turn runs after the barge-in half-turn on canonical history.
+    ws.command_ok(Command::TurnText {
+        text: "second question".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    let final_ev = ws
+        .wait_event(|e| e.event_type == "response.final" && e.data["outcome"]["text"] == "Next reply.")
+        .await;
+    let turn2 = final_ev.data["turn_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == turn2)
+        .await;
+    let history_text = read_history(&srv, "alice", "s1");
+    assert_eq!(history_text.lines().count(), 2);
+    assert!(history_text.lines().next().unwrap().contains("\"barge_in\""));
+    assert!(history_text.contains("second question"));
+    // The next turn's canonical request includes the barge-in record rendered
+    // as separate developer marker + user half-turn message.
+    let chats: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/v1/chat/completions")
+        .collect();
+    let last_turn_body = chats[chats.len() - 2].json_body();
+    let roles: Vec<&str> = last_turn_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert!(roles.contains(&"user"));
+    let contents: Vec<String> = last_turn_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["content"].as_str().map(str::to_string))
+        .collect();
+    assert!(contents.iter().any(|c| c == "actually wait"));
+    assert!(contents
+        .iter()
+        .any(|c| c.contains("interrupted the previous assistant turn")));
+    assert!(contents.iter().any(|c| c == "second question"));
+}
+
+#[tokio::test]
+async fn m5_barge_in_audio_waits_for_quick_asr_and_cancel_group_cancels_pending() {
+    let fake = FakeLoom::start();
+    fake.set_transcribe("barge in audio words", json!({"service_ms": 5.0}));
+    fake.set_transcribe_delay(150);
+    fake.push_chat(ack_plan()); // extension ack for barge-in record
+    let srv = start_gateway(&fake, GatewayOptions::default()).await;
+    let mut ws = TestWs::connect(srv.addr).await;
+    let _ = setup_session(&mut ws, "alice", "s1").await;
+    let wav = encode_wav_pcm16(16000, 1, &[1u8, 0, 2, 0, 3, 0, 4, 0]).unwrap();
+    let wav_b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+    let barge = ws
+        .command_ok(Command::BargeIn {
+            text: None,
+            utterance_id: None,
+            audio_base64: Some(wav_b64.clone()),
+            media_type: Some("audio/wav".to_string()),
+            surface_id: Some("mic".to_string()),
+            sample_rate: None,
+            channels: None,
+            reason: None,
+            cancel_queued_group: None,
+            cancel_group: Some("bg".to_string()),
+        })
+        .await;
+    assert_eq!(barge["source"], "audio");
+    assert_eq!(barge["transcript_ready"], false);
+    assert_eq!(barge["commit_race"], "idle");
+    let barge_in_id = barge["barge_in_id"].as_str().unwrap().to_string();
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["pending_barge_in"]["barge_in_id"], barge_in_id);
+    ws.wait_event(|e| e.event_type == "barge_in.requested" && e.data["source"] == "audio")
+        .await;
+    ws.wait_event(|e| e.event_type == "asr.completed" && e.data["alias"] == "quick-asr")
+        .await;
+    let recorded = ws
+        .wait_event(|e| e.event_type == "barge_in.recorded" && e.data["barge_in_id"] == barge_in_id)
+        .await;
+    assert_eq!(recorded.data["context_rev"], 1);
+    assert_eq!(recorded.data["user_text"], "barge in audio words");
+    ws.wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "idle" && e.data["turn_id"] == barge_in_id)
+        .await;
+    let history_text = read_history(&srv, "alice", "s1");
+    let record: Value = serde_json::from_str(history_text.lines().next().unwrap()).unwrap();
+    assert_eq!(record["type"], "barge_in");
+    assert_eq!(record["user_text"], "barge in audio words");
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["context_rev"], 1);
+    assert!(snap["active_turn"].is_null());
+    let utt = snap["recent_utterances"][0]["utterance"]["utterance_id"].as_str().unwrap().to_string();
+    assert_eq!(utt, barge["utterance_id"].as_str().unwrap());
+    let list = ws
+        .command_ok(Command::TranscriptList { utterance_id: utt })
+        .await;
+    assert_eq!(list["revisions"][0]["kind"], "quick_asr");
+    assert_eq!(list["revisions"][0]["text"], "barge in audio words");
+
+    // Pending audio barge-in cancelled by its durable cancel group before
+    // quick ASR finishes -> explicit barge_in.cancelled, no history record.
+    fake.set_transcribe_delay(300);
+    let barge2 = ws
+        .command_ok(Command::BargeIn {
+            text: None,
+            utterance_id: None,
+            audio_base64: Some(wav_b64),
+            media_type: Some("audio/wav".to_string()),
+            surface_id: Some("mic".to_string()),
+            sample_rate: None,
+            channels: None,
+            reason: None,
+            cancel_queued_group: None,
+            cancel_group: Some("bg2".to_string()),
+        })
+        .await;
+    let barge2_id = barge2["barge_in_id"].as_str().unwrap().to_string();
+    let cancelled = ws
+        .command_ok(Command::QueueCancelGroup {
+            cancel_group: "bg2".to_string(),
+            reason: Some("user cancelled barge-in".to_string()),
+            session_id: None,
+        })
+        .await;
+    assert_eq!(cancelled.as_array().unwrap().len(), 1);
+    let cancelled_ev = ws
+        .wait_event(|e| e.event_type == "barge_in.cancelled" && e.data["barge_in_id"] == barge2_id)
+        .await;
+    assert_eq!(cancelled_ev.data["reason"], "queue_entry_cancelled");
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(ws
+        .seen_event(|e| e.event_type == "barge_in.recorded" && e.data["barge_in_id"] == barge2_id)
+        .is_none());
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["context_rev"], 1);
+    assert!(snap["pending_barge_in"].is_null());
+    assert_eq!(read_history(&srv, "alice", "s1").lines().count(), 1);
+}
+
+#[tokio::test]
+async fn m5_barge_in_during_extension_appends_after_committed_turn() {
+    let fake = FakeLoom::start();
+    fake.push_chat(content_plan(&["Committed reply."]));
+    fake.push_chat(delayed_plan("<context-ack/>", 250));
+    fake.push_chat(ack_plan()); // barge-in extension ack
+    let srv = start_gateway(&fake, GatewayOptions::default()).await;
+    let mut ws = TestWs::connect(srv.addr).await;
+    let _ = setup_session(&mut ws, "alice", "s1").await;
+    ws.command_ok(Command::TurnText {
+        text: "before".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    ws.wait_event(|e| e.event_type == "context.committed" && e.data["context_rev"] == 1)
+        .await;
+    ws.wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "extending_context")
+        .await;
+    let barge = ws
+        .command_ok(Command::BargeIn {
+            text: Some("after commit".to_string()),
+            utterance_id: None,
+            audio_base64: None,
+            media_type: None,
+            surface_id: Some("mic".to_string()),
+            sample_rate: None,
+            channels: None,
+            reason: None,
+            cancel_queued_group: Some(true),
+            cancel_group: None,
+        })
+        .await;
+    assert_eq!(barge["queued_after_commit"], true);
+    assert_eq!(barge["cancel_requested"], false);
+    assert_eq!(barge["turn_cancelled"], false);
+    assert_eq!(barge["commit_race"], "after_commit");
+    let barge_id = barge["barge_in_id"].as_str().unwrap().to_string();
+    // The committed turn completes with its checkpoint; barge-in is recorded
+    // on top of it as a new context revision.
+    ws.wait_event(|e| e.event_type == "turn.completed").await;
+    ws.wait_event(|e| {
+        e.event_type == "checkpoint.pinned" && e.data["context_rev"] == 1
+    })
+    .await;
+    let recorded = ws
+        .wait_event(|e| e.event_type == "barge_in.recorded" && e.data["barge_in_id"] == barge_id)
+        .await;
+    assert_eq!(recorded.data["context_rev"], 2);
+    assert_eq!(recorded.data["user_text"], "after commit");
+    ws.wait_event(|e| {
+        e.event_type == "checkpoint.pinned" && e.data["context_rev"] == 2
+    })
+    .await;
+    ws.wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "idle" && e.data["turn_id"] == barge_id)
+        .await;
+    assert!(ws.seen_event(|e| e.event_type == "turn.cancelled").is_none());
+    let history_text = read_history(&srv, "alice", "s1");
+    let lines: Vec<Value> = history_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["type"], "turn");
+    assert_eq!(lines[0]["user_text"], "before");
+    assert_eq!(lines[0]["assistant"]["text"], "Committed reply.");
+    assert_eq!(lines[1]["type"], "barge_in");
+    assert_eq!(lines[1]["user_text"], "after commit");
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["context_rev"], 2);
+    assert!(snap["active_turn"].is_null());
+}
+
+#[tokio::test]
+async fn m5_ui_session_switch_waits_for_turn_cancel_or_completion() {
+    // Part A: finish-turn-then-switch with surface Switching transaction.
+    let fake = FakeLoom::start();
+    fake.push_chat(delayed_plan("Switching after reply.", 220));
+    fake.push_chat(ack_plan());
+    let srv = start_gateway(&fake, GatewayOptions::default()).await;
+    let mut ws = TestWs::connect(srv.addr).await;
+    let _ = setup_session(&mut ws, "alice", "s1").await;
+    ws.command_ok(Command::SessionCreate {
+        persona_id: "alice".to_string(),
+        session_id: "s2".to_string(),
+        display_name: Some("S2".to_string()),
+        kind: None,
+        owned_chat_session_id: None,
+        system_text: None,
+        turn_suffix_text: None,
+        metadata: None,
+    })
+    .await;
+    let mut observer = TestWs::connect(srv.addr).await;
+    observer.hello().await;
+    let _ = observer.reattach("alice", "s2").await;
+
+    ws.command_ok(Command::TurnText {
+        text: "finish me".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    ws.wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "generating")
+        .await;
+    // Active capture on the target surface rejects the switch request.
+    let cap = ws
+        .command_ok(Command::CaptureBegin {
+            surface_id: "mic".to_string(),
+            sample_rate: 16000,
+            channels: 1,
+        })
+        .await;
+    let cap_id = cap["utterance_id"].as_str().unwrap().to_string();
+    ws.command_ok(Command::CaptureAppend {
+        utterance_id: cap_id.clone(),
+        pcm_base64: base64::engine::general_purpose::STANDARD.encode([1u8, 0, 2, 0]),
+    })
+    .await;
+    let (code, _) = ws
+        .command_err(Command::SessionSwitch {
+            session_id: "s2".to_string(),
+            persona_id: None,
+            surface_id: Some("mic".to_string()),
+        })
+        .await;
+    assert_eq!(code, "capture_active");
+    ws.command_ok(Command::CaptureAbort {
+        utterance_id: cap_id,
+        reason: Some("test".to_string()),
+    })
+    .await;
+
+    let pending = ws
+        .command_ok(Command::SessionSwitch {
+            session_id: "s2".to_string(),
+            persona_id: None,
+            surface_id: Some("mic".to_string()),
+        })
+        .await;
+    assert_eq!(pending["pending"], true);
+    assert_eq!(pending["from_session_id"], "s1");
+    assert_eq!(pending["to_session_id"], "s2");
+    assert_eq!(pending["surface_id"], "mic");
+    assert!(pending["turn_id"].is_string());
+    let requested = ws
+        .wait_event(|e| e.event_type == "session.switch_requested" && e.data["source"] == "ui")
+        .await;
+    assert_eq!(requested.data["to_session_id"], "s2");
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["session_id"], "s1");
+    assert_eq!(snap["pending_switch"], "s2");
+    assert_eq!(snap["bindings"][0]["bound_session_id"], "s1");
+    assert_eq!(snap["metadata"]["pending_switch"]["to_session_id"], "s2");
+    {
+        let meta = read_session_metadata_readonly(&srv.paths, "alice", "s1");
+        assert_eq!(meta["pending_switch"]["to_session_id"], "s2");
+        assert_eq!(
+            read_surface_bound_readonly(&srv.paths, "alice", "mic").as_deref(),
+            Some("s1")
+        );
+    }
+    // Surface is Switching: capture refused, conflicting switch rejected.
+    let (code, _) = ws
+        .command_err(Command::CaptureBegin {
+            surface_id: "mic".to_string(),
+            sample_rate: 16000,
+            channels: 1,
+        })
+        .await;
+    assert_eq!(code, "surface_switching");
+    let (code, _) = ws
+        .command_err(Command::SessionSwitch {
+            session_id: "s2".to_string(),
+            persona_id: None,
+            surface_id: Some("mic".to_string()),
+        })
+        .await;
+    assert_eq!(code, "switch_pending");
+
+    ws.wait_event(|e| e.event_type == "turn.completed").await;
+    let applied = ws
+        .wait_event(|e| e.event_type == "session.switch_applied" && e.data["to_session_id"] == "s2")
+        .await;
+    assert_eq!(applied.data["source"], "ui");
+    assert_eq!(applied.data["surface_id"], "mic");
+    // Observer attached to target session sees the surface switch event.
+    let obs_switched = observer
+        .wait_event(|e| e.event_type == "surface.switched" && e.data["to_session_id"] == "s2")
+        .await;
+    assert_eq!(obs_switched.data["from_session_id"], "s1");
+    // Connection lock moved to s2 after delivering the switch event.
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["session_id"], "s2");
+    assert!(snap["pending_switch"].is_null());
+    assert_eq!(snap["bindings"][0]["bound_session_id"], "s2");
+    {
+        let store = open_persona(&srv.paths, "alice").unwrap();
+        let surface = store.get_surface("mic").unwrap();
+        assert_eq!(surface.bound_session_id.as_deref(), Some("s2"));
+        let record = store.get_session("s1").unwrap();
+        assert!(!record.metadata.contains_key("pending_switch"));
+    }
+    drop(observer);
+
+    // Part B: explicit cancel before switch applies the pending switch.
+    let fake2 = FakeLoom::start();
+    fake2.push_chat(FakeChatResponse::sse_hold_open(
+        vec![FakeWrite::data_json(&chunk(json!({"role": "assistant"}), None))],
+        20,
+    ));
+    let srv2 = start_gateway(&fake2, GatewayOptions::default()).await;
+    let mut ws2 = TestWs::connect(srv2.addr).await;
+    let _ = setup_session(&mut ws2, "alice", "s1").await;
+    ws2.command_ok(Command::SessionCreate {
+        persona_id: "alice".to_string(),
+        session_id: "s2".to_string(),
+        display_name: Some("S2".to_string()),
+        kind: None,
+        owned_chat_session_id: None,
+        system_text: None,
+        turn_suffix_text: None,
+        metadata: None,
+    })
+    .await;
+    ws2.command_ok(Command::TurnText {
+        text: "cancel then switch".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    ws2.wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "generating")
+        .await;
+    let pending2 = ws2
+        .command_ok(Command::SessionSwitch {
+            session_id: "s2".to_string(),
+            persona_id: None,
+            surface_id: Some("mic".to_string()),
+        })
+        .await;
+    assert_eq!(pending2["pending"], true);
+    ws2.command_ok(Command::TurnCancel {
+        reason: Some("cancel first".to_string()),
+        cancel_queued_group: None,
+    })
+    .await;
+    ws2.wait_event(|e| e.event_type == "turn.cancelled").await;
+    ws2.wait_event(|e| e.event_type == "session.switch_applied" && e.data["to_session_id"] == "s2")
+        .await;
+    ws2.wait_event(|e| e.event_type == "turn.phase" && e.data["phase"] == "idle")
+        .await;
+    let snap2 = ws2.command_ok(Command::Snapshot).await;
+    assert_eq!(snap2["session_id"], "s2");
+    assert_eq!(snap2["bindings"][0]["bound_session_id"], "s2");
+    assert_eq!(snap2["context_rev"], 0);
+    assert_eq!(read_history(&srv2, "alice", "s1"), "");
+}
+
+#[tokio::test]
+async fn m5_cancel_during_tool_job_rejects_stale_job_events() {
+    let fake = FakeLoom::start();
+    fake.set_transcribe("hello from clip", json!({"service_ms": 4.0}));
+    fake.set_transcribe_delay(220);
+    fake.push_chat(tool_plan(
+        None,
+        &[("call-q", "utterance.quality_transcribe", "{}")],
+    ));
+    let srv = start_gateway(&fake, GatewayOptions::default()).await;
+    let mut ws = TestWs::connect(srv.addr).await;
+    let _ = setup_session(&mut ws, "alice", "s1").await;
+    let wav = encode_wav_pcm16(16000, 1, &[1u8, 0, 2, 0, 3, 0, 4, 0]).unwrap();
+    ws.command_ok(Command::CaptureUpload {
+        surface_id: "mic".to_string(),
+        audio_base64: base64::engine::general_purpose::STANDARD.encode(&wav),
+        media_type: Some("audio/wav".to_string()),
+        sample_rate: None,
+        channels: None,
+    })
+    .await;
+    ws.wait_event(|e| {
+        e.event_type == "tool.started" && e.data["tool"] == "utterance.quality_transcribe"
+    })
+    .await;
+    ws.wait_event(|e| {
+        e.event_type == "turn.phase" && e.data["phase"] == "tool_running"
+    })
+    .await;
+    let cancel = ws
+        .command_ok(Command::TurnCancel {
+            reason: Some("stop tool".to_string()),
+            cancel_queued_group: None,
+        })
+        .await;
+    assert_eq!(cancel["accepted"], true);
+    let cancelled = ws.wait_event(|e| e.event_type == "turn.cancelled").await;
+    assert_eq!(cancelled.data["status"], "cancelled");
+    let asr_cancelled = ws
+        .wait_event(|e| e.event_type == "asr.cancelled")
+        .await;
+    assert_eq!(asr_cancelled.data["reason"], "turn_cancelled");
+    // Wait beyond the fake transcription delay: no late completion/quality
+    // revision or response/commit appears (stale events rejected).
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(ws.seen_event(|e| e.event_type == "response.final").is_none());
+    assert!(ws
+        .seen_event(|e| e.event_type == "context.committed")
+        .is_none());
+    let snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(snap["context_rev"], 0);
+    assert!(snap["active_turn"].is_null());
+    assert_eq!(read_history(&srv, "alice", "s1"), "");
+    let utterance_id = snap["recent_utterances"][0]["utterance"]["utterance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let list = ws
+        .command_ok(Command::TranscriptList { utterance_id })
+        .await;
+    assert_eq!(list["revisions"].as_array().unwrap().len(), 1);
+    assert_eq!(list["revisions"][0]["kind"], "quick_asr");
+    let jobs = ws.command_ok(Command::AsrJobs { session_id: None }).await;
+    let quality = jobs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["kind"] == "quality")
+        .unwrap();
+    assert_eq!(quality["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn m5_fork_at_rev_bootstrap_and_multi_persona_switching() {
+    let fake = FakeLoom::start();
+    fake.push_chat(content_plan(&["One."]));
+    fake.push_chat(ack_plan());
+    fake.push_chat(content_plan(&["Two."]));
+    fake.push_chat(ack_plan());
+    fake.push_chat(content_plan(&["Fork reply."]));
+    fake.push_chat(ack_plan());
+    fake.push_chat(content_plan(&["Boot reply."]));
+    fake.push_chat(ack_plan());
+    fake.push_chat(content_plan(&["Bob reply."]));
+    fake.push_chat(ack_plan());
+    let srv = start_gateway(&fake, GatewayOptions::default()).await;
+    let mut ws = TestWs::connect(srv.addr).await;
+    let _ = setup_session(&mut ws, "alice", "s1").await;
+
+    for (text, reply) in [("first", "One."), ("second", "Two.")] {
+        ws.command_ok(Command::TurnText {
+            text: text.to_string(),
+            surface_id: Some("mic".to_string()),
+            coalesce_group: None,
+            cancel_group: None,
+        })
+        .await;
+        let final_ev = ws
+            .wait_event(|e| e.event_type == "response.final" && e.data["outcome"]["text"] == reply)
+            .await;
+        let tid = final_ev.data["turn_id"].as_str().unwrap().to_string();
+        ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == tid)
+            .await;
+    }
+    let s1_snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(s1_snap["context_rev"], 2);
+    let s1_checkpoint = s1_snap["loom_checkpoint"].as_str().unwrap().to_string();
+    let s1_history = read_history(&srv, "alice", "s1");
+    assert_eq!(s1_history.lines().count(), 2);
+
+    // Fork at rev 1 with instruction overrides.
+    let forked = ws
+        .command_ok(Command::SessionFork {
+            persona_id: "alice".to_string(),
+            source_session_id: "s1".to_string(),
+            new_session_id: "s1-fork".to_string(),
+            display_name: Some("Fork".to_string()),
+            context_rev: Some(1),
+            system_text: Some("Fork system.".to_string()),
+            turn_suffix_text: Some("Fork suffix.".to_string()),
+            metadata: None,
+        })
+        .await;
+    assert_eq!(forked["seed_kind"], "fork");
+    assert_eq!(forked["parent_session_id"], "s1");
+    assert_eq!(forked["fork_context_rev"], 1);
+    assert_eq!(forked["context_rev"], 1);
+    let fork_history = read_history(&srv, "alice", "s1-fork");
+    assert_eq!(fork_history.lines().count(), 1);
+    assert!(fork_history.contains("first"));
+    assert!(!fork_history.contains("second"));
+    assert_eq!(
+        fork_history,
+        std::fs::read_to_string(srv.paths.session_snapshot_path("alice", "s1", 1)).unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(srv.paths.session_system_path("alice", "s1-fork")).unwrap(),
+        "Fork system."
+    );
+    assert_eq!(
+        std::fs::read_to_string(srv.paths.session_turn_suffix_path("alice", "s1-fork")).unwrap(),
+        "Fork suffix."
+    );
+    let fork_log = read_session_log(&srv, "alice", "s1-fork");
+    assert!(fork_log.contains("session.forked"));
+
+    // Fork at rev 0 is empty and independent.
+    let empty = ws
+        .command_ok(Command::SessionFork {
+            persona_id: "alice".to_string(),
+            source_session_id: "s1".to_string(),
+            new_session_id: "s1-empty".to_string(),
+            display_name: Some("Empty fork".to_string()),
+            context_rev: Some(0),
+            system_text: None,
+            turn_suffix_text: None,
+            metadata: None,
+        })
+        .await;
+    assert_eq!(empty["context_rev"], 0);
+    assert_eq!(read_history(&srv, "alice", "s1-empty"), "");
+
+    // Context-blob and summary bootstrap seeds.
+    let boot = ws
+        .command_ok(Command::SessionBootstrap {
+            persona_id: "alice".to_string(),
+            new_session_id: "s1-boot".to_string(),
+            display_name: Some("Boot".to_string()),
+            kind: None,
+            seed_kind: Some("context_blob".to_string()),
+            summary_text: "Remember green tea.".to_string(),
+            system_text: Some("Boot system.".to_string()),
+            turn_suffix_text: Some("Boot suffix.".to_string()),
+            metadata: None,
+        })
+        .await;
+    assert_eq!(boot["seed_kind"], "context_blob");
+    assert_eq!(boot["context_rev"], 1);
+    let boot_history = read_history(&srv, "alice", "s1-boot");
+    let record: Value = serde_json::from_str(boot_history.lines().next().unwrap()).unwrap();
+    assert_eq!(record["type"], "compaction");
+    assert_eq!(record["summary_text"], "Remember green tea.");
+    let summary_seed = ws
+        .command_ok(Command::SessionBootstrap {
+            persona_id: "alice".to_string(),
+            new_session_id: "s1-sum".to_string(),
+            display_name: Some("Summary".to_string()),
+            kind: None,
+            seed_kind: Some("summary".to_string()),
+            summary_text: "Summary seed.".to_string(),
+            system_text: None,
+            turn_suffix_text: None,
+            metadata: None,
+        })
+        .await;
+    assert_eq!(summary_seed["seed_kind"], "summary");
+    assert_eq!(summary_seed["context_rev"], 1);
+
+    // Switch surface/lock to fork (idle immediate) and turn with overrides.
+    let switched = ws
+        .command_ok(Command::SessionSwitch {
+            session_id: "s1-fork".to_string(),
+            persona_id: None,
+            surface_id: Some("mic".to_string()),
+        })
+        .await;
+    assert_eq!(switched["session_id"], "s1-fork");
+    assert_eq!(switched["bindings"][0]["bound_session_id"], "s1-fork");
+    assert!(switched["last_events"].as_array().unwrap().iter().any(|e| {
+        e["type"] == "surface.switched" && e["data"]["to_session_id"] == "s1-fork"
+    }));
+    ws.command_ok(Command::TurnText {
+        text: "fork question".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    let fork_final = ws
+        .wait_event(|e| e.event_type == "response.final" && e.data["outcome"]["text"] == "Fork reply.")
+        .await;
+    let fork_tid = fork_final.data["turn_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == fork_tid)
+        .await;
+    let fork_history = read_history(&srv, "alice", "s1-fork");
+    assert_eq!(fork_history.lines().count(), 2);
+    assert!(fork_history.contains("first"));
+    assert!(fork_history.contains("fork question"));
+    assert!(!fork_history.contains("second"));
+    // Source session history is unchanged; checkpoint identity differs.
+    assert_eq!(read_history(&srv, "alice", "s1"), s1_history);
+    let fork_snap = ws.command_ok(Command::Snapshot).await;
+    assert_eq!(fork_snap["context_rev"], 2);
+    assert_ne!(fork_snap["loom_checkpoint"].as_str().unwrap(), s1_checkpoint);
+    let chats: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/v1/chat/completions")
+        .collect();
+    let fork_request = chats
+        .iter()
+        .find(|r| {
+            let body = r.json_body();
+            body["messages"]
+                .as_array()
+                .map(|m| m.iter().any(|msg| msg["content"] == "Fork system."))
+                .unwrap_or(false)
+        })
+        .expect("fork turn request uses override system text");
+    let fork_messages = fork_request.json_body()["messages"].as_array().unwrap().clone();
+    let fork_roles: Vec<&str> = fork_messages
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(fork_roles[0], "system");
+    assert_eq!(fork_messages[0]["content"], "Fork system.");
+    assert!(fork_messages
+        .iter()
+        .any(|m| m["content"] == "Fork suffix."));
+    assert!(!fork_request.json_body().to_string().contains("Keep replies short."));
+
+    // Bootstrap session turn: summary seed rendered as separate developer
+    // context and new turn appends after it.
+    ws.command_ok(Command::SessionSwitch {
+        session_id: "s1-boot".to_string(),
+        persona_id: None,
+        surface_id: Some("mic".to_string()),
+    })
+    .await;
+    ws.command_ok(Command::TurnText {
+        text: "boot question".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    let boot_final = ws
+        .wait_event(|e| e.event_type == "response.final" && e.data["outcome"]["text"] == "Boot reply.")
+        .await;
+    let boot_tid = boot_final.data["turn_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == boot_tid)
+        .await;
+    let boot_history = read_history(&srv, "alice", "s1-boot");
+    let lines: Vec<Value> = boot_history
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["type"], "compaction");
+    assert_eq!(lines[1]["type"], "turn");
+    assert_eq!(lines[1]["user_text"], "boot question");
+    let chats: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/v1/chat/completions")
+        .collect();
+    let boot_request = chats
+        .iter()
+        .find(|r| {
+            r.json_body()["messages"]
+                .as_array()
+                .map(|m| m.iter().any(|msg| msg["content"] == "Boot system."))
+                .unwrap_or(false)
+        })
+        .expect("bootstrap turn request uses override system text");
+    let boot_messages = boot_request.json_body()["messages"].as_array().unwrap().clone();
+    assert!(boot_messages
+        .iter()
+        .any(|m| m["role"] == "developer" && m["content"] == "Remember green tea."));
+    assert!(boot_messages
+        .iter()
+        .any(|m| m["content"] == "Boot suffix."));
+
+    // Multi-persona: create bob/s1, attach (public protocol) and turn in
+    // isolation; switching back to alice keeps independent histories.
+    ws.command_ok(Command::PersonaCreate {
+        persona_id: "bob".to_string(),
+        display_name: Some("Bob".to_string()),
+        defaults: None,
+    })
+    .await;
+    ws.command_ok(Command::SessionCreate {
+        persona_id: "bob".to_string(),
+        session_id: "s1".to_string(),
+        display_name: Some("Bob S1".to_string()),
+        kind: None,
+        owned_chat_session_id: None,
+        system_text: Some("You are Bob.".to_string()),
+        turn_suffix_text: None,
+        metadata: None,
+    })
+    .await;
+    let bob_view = ws.reattach("bob", "s1").await;
+    assert_eq!(bob_view.persona_id, "bob");
+    ws.command_ok(Command::SurfaceBind {
+        surface_id: "mic".to_string(),
+        modality: Some("utturn".to_string()),
+        owner_agent: Some("turn-test".to_string()),
+        session_id: Some("s1".to_string()),
+    })
+    .await;
+    ws.command_ok(Command::TurnText {
+        text: "bob hello".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    let bob_final = ws
+        .wait_event(|e| e.event_type == "response.final" && e.data["outcome"]["text"] == "Bob reply.")
+        .await;
+    let bob_tid = bob_final.data["turn_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == bob_tid)
+        .await;
+    let bob_history = read_history(&srv, "bob", "s1");
+    assert_eq!(bob_history.lines().count(), 1);
+    assert!(bob_history.contains("bob hello"));
+    assert!(!bob_history.contains("boot question"));
+    let alice_view = ws.reattach("alice", "s1-boot").await;
+    assert_eq!(alice_view.persona_id, "alice");
+    assert_eq!(alice_view.context_rev, 2);
+    assert_eq!(read_history(&srv, "alice", "s1-boot"), boot_history);
+    assert_eq!(read_history(&srv, "alice", "s1"), s1_history);
+}
+
+
+#[tokio::test]
+async fn m5_barge_in_during_playback_interrupts_speech_and_records() {
+    let fake = FakeLoom::start();
+    fake.set_speech_pcm(vec![7u8, 0, 8, 0, 9, 0]);
+    fake.set_speech_delay(300);
+    fake.push_chat(content_plan(&["Playing speech."]));
+    fake.push_chat(ack_plan());
+    fake.push_chat(ack_plan()); // extension ack for barge-in record
+    let srv = start_gateway(&fake, GatewayOptions::default()).await;
+    let mut ws = TestWs::connect(srv.addr).await;
+    let _ = setup_session(&mut ws, "alice", "s1").await;
+    ws.command_ok(Command::TurnText {
+        text: "say something".to_string(),
+        surface_id: Some("mic".to_string()),
+        coalesce_group: None,
+        cancel_group: None,
+    })
+    .await;
+    let final_ev = ws.wait_event(|e| e.event_type == "response.final").await;
+    let turn_id = final_ev.data["turn_id"].as_str().unwrap().to_string();
+    ws.wait_event(|e| e.event_type == "turn.completed" && e.data["turn_id"] == turn_id)
+        .await;
+    ws.wait_event(|e| e.event_type == "playback.started" && e.data["kind"] == "response")
+        .await;
+    let barge = ws
+        .command_ok(Command::BargeIn {
+            text: Some("stop, listen to me".to_string()),
+            utterance_id: None,
+            audio_base64: None,
+            media_type: None,
+            surface_id: Some("mic".to_string()),
+            sample_rate: None,
+            channels: None,
+            reason: Some("barge during speech".to_string()),
+            cancel_queued_group: None,
+            cancel_group: None,
+        })
+        .await;
+    assert_eq!(barge["playback_interrupted"], 1);
+    assert_eq!(barge["commit_race"], "idle");
+    assert_eq!(barge["cancel_requested"], false);
+    ws.wait_event(|e| {
+        e.event_type == "playback.interrupted" && e.data["kind"] == "response"
+    })
+    .await;
+    let barge_id = barge["barge_in_id"].as_str().unwrap().to_string();
+    let recorded = ws
+        .wait_event(|e| e.event_type == "barge_in.recorded" && e.data["barge_in_id"] == barge_id)
+        .await;
+    assert_eq!(recorded.data["context_rev"], 2);
+    let history_text = read_history(&srv, "alice", "s1");
+    let lines: Vec<Value> = history_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["type"], "turn");
+    assert_eq!(lines[1]["type"], "barge_in");
+    assert_eq!(lines[1]["user_text"], "stop, listen to me");
 }

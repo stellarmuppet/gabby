@@ -99,3 +99,16 @@ universal stale-turn-id rejection (`TurnReject::StaleTurnId`), and structured
 reject reasons; `tests/turn_state_test.rs` runs the exhaustive state × event
 harness and exact edge assertions. Session settings/feedback validation live in
 `core::feedback`.
+
+## Cancellation, barge-in, and compaction seam (M5)
+
+`SessionMachine` adds `Cancelling{turn_id}` (reachable via `Cancel` from
+`Preparing`/`Generating`/`ToolPending`/`ToolRunning`; `NotCancellable` rejects
+from `Finalizing`/`ExtendingContext`/`RebuildingContext`/`BargeInRecording`/
+`Compacting`), `BargeInRecording{barge_in_id}` (`StartBargeIn` from Idle,
+`BargeInCommitted` → `ExtendingContext`), and `Compacting{kind}`
+(`StartCompaction`, `CompactionCompleted`, `CompactionFailed`; cancel/barge-in
+rejected). The exhaustive sweep in `tests/turn_state_test.rs` covers all new
+states/events and stale-id rejects; M5 gateway tests cover cancellation races,
+playback interrupt, barge-in before/after commit, pending switch/surface
+transaction, and fork/bootstrap/persona flows.

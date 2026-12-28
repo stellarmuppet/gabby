@@ -16,6 +16,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::watch;
@@ -30,7 +32,8 @@ use crate::core::{
     merge_catalog, validate_final_outcome, validate_voice_directive,
 };
 use crate::daemons::gateway::{
-    ActiveTurnRuntime, Gateway, GatewayInner, SessionRuntime, proto_err, store_proto_err,
+    ActiveTurnRuntime, AsrJobKind, Gateway, GatewayInner, PendingBargeIn, PendingSwitch,
+    SessionRuntime, proto_err, store_proto_err,
 };
 use crate::daemons::speech::{ResolvedVoice, SpeechPlan};
 use crate::loom::{
@@ -503,6 +506,53 @@ fn drain_cache_events(gw: &Gateway, persona_id: &str, session_id: &str) {
     }
 }
 
+pub(crate) struct BargeInInput {
+    pub text: Option<String>,
+    pub utterance_id: Option<String>,
+    pub audio_base64: Option<String>,
+    pub media_type: Option<String>,
+    pub surface_id: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u16>,
+    pub reason: Option<String>,
+    pub cancel_queued_group: bool,
+    pub cancel_group: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CancelOutcome {
+    pub turn_id: Option<String>,
+    pub accepted: bool,
+    pub cancelled: bool,
+    pub partial: bool,
+    pub reason: String,
+    pub cancelled_queue_entries: Vec<SessionQueueEntry>,
+}
+
+impl CancelOutcome {
+    fn no_active() -> Self {
+        Self {
+            turn_id: None,
+            accepted: false,
+            cancelled: false,
+            partial: false,
+            reason: "no_active_turn".to_string(),
+            cancelled_queue_entries: Vec::new(),
+        }
+    }
+
+    fn not_cancellable(turn_id: Option<String>, phase: &str) -> Self {
+        Self {
+            turn_id,
+            accepted: false,
+            cancelled: false,
+            partial: true,
+            reason: format!("not_cancellable:{phase}"),
+            cancelled_queue_entries: Vec::new(),
+        }
+    }
+}
+
 impl Gateway {
     pub(crate) fn runtime_mut<'a>(
         &self,
@@ -577,7 +627,10 @@ impl Gateway {
                             active.step = *step;
                         }
                     }
-                    let next_turn = next.turn_id().map(str::to_string);
+                    let next_turn = next
+                        .turn_id()
+                        .map(str::to_string)
+                        .or_else(|| current_state.turn_id().map(str::to_string));
                     let step_now = runtime.active_turn.as_ref().map(|a| a.step).unwrap_or(0);
                     let tool_now = runtime.active_turn.as_ref().and_then(|a| a.tool.clone());
                     for action in transition.actions {
@@ -673,8 +726,189 @@ impl Gateway {
                 return Ok(None);
             }
         }
+        // Pending barge-in half-turn records take priority over normal queue
+        // work once the session is Idle and the utterance transcript exists.
+        loop {
+            let pending = inner
+                .sessions
+                .get(&(persona_id.to_string(), session_id.to_string()))
+                .and_then(|r| r.pending_barge_in.clone());
+            let Some(pb) = pending else {
+                break;
+            };
+            let entry = store.get_queue_entry(&pb.entry_id).ok();
+            let still_queued = entry
+                .as_ref()
+                .map(|e| e.state == QueueState::Queued)
+                .unwrap_or(false);
+            if !still_queued {
+                if let Some(rt) = inner
+                    .sessions
+                    .get_mut(&(persona_id.to_string(), session_id.to_string()))
+                {
+                    rt.pending_barge_in = None;
+                }
+                let _ = store.append_session_event(
+                    session_id,
+                    "barge_in.cancelled",
+                    json!({
+                        "barge_in_id": pb.barge_in_id,
+                        "utterance_id": pb.utterance_id,
+                        "entry_id": pb.entry_id,
+                        "reason": "queue_entry_cancelled",
+                    }),
+                );
+                self.publish_locked(inner, persona_id, session_id)?;
+                emit_local_log(
+                    self,
+                    LogLevel::Info,
+                    "session",
+                    "barge_in.cancelled",
+                    persona_id,
+                    session_id,
+                    vec![("barge_in_id", json!(pb.barge_in_id))],
+                );
+                continue;
+            }
+            let utterance = store
+                .get_utterance(&pb.utterance_id)
+                .map_err(store_proto_err)?;
+            if utterance.selected_revision_id.is_none() {
+                if matches!(
+                    utterance.status,
+                    UtteranceStatus::Failed
+                        | UtteranceStatus::Interrupted
+                        | UtteranceStatus::Aborted
+                ) {
+                    if let Some(rt) = inner
+                        .sessions
+                        .get_mut(&(persona_id.to_string(), session_id.to_string()))
+                    {
+                        rt.pending_barge_in = None;
+                    }
+                    let _ = store.cancel_queue_entry(&pb.entry_id, Some("barge_in_failed"));
+                    let _ = store.append_session_event(
+                        session_id,
+                        "barge_in.failed",
+                        json!({
+                            "barge_in_id": pb.barge_in_id,
+                            "utterance_id": pb.utterance_id,
+                            "entry_id": pb.entry_id,
+                            "reason": "quick_asr_failed",
+                        }),
+                    );
+                    self.publish_locked(inner, persona_id, session_id)?;
+                    emit_local_log(
+                        self,
+                        LogLevel::Warn,
+                        "session",
+                        "barge_in.failed",
+                        persona_id,
+                        session_id,
+                        vec![("barge_in_id", json!(pb.barge_in_id))],
+                    );
+                    continue;
+                }
+                // Waiting for the barge-in clip's quick ASR transcript.
+                return Ok(None);
+            }
+            let env = TurnMachineEnv {
+                max_tool_steps: self.options.tool_step_cap,
+            };
+            let state = inner
+                .sessions
+                .get(&(persona_id.to_string(), session_id.to_string()))
+                .map(|r| r.state.clone())
+                .unwrap_or(SessionState::Idle);
+            let next = match SessionMachine.step(
+                &state,
+                TurnEvent::StartBargeIn {
+                    barge_in_id: pb.barge_in_id.clone(),
+                },
+                &env,
+            ) {
+                StepResult::Transitioned(t) => t.next,
+                StepResult::Rejected { reject, .. } => {
+                    return Err(proto_err(
+                        "invalid_state",
+                        format!("cannot start barge-in record: {reject:?}"),
+                    ));
+                }
+            };
+            let started_at = now_rfc3339();
+            {
+                let runtime = self.runtime_mut(inner, persona_id, session_id);
+                runtime.state = next;
+                runtime.pending_barge_in = None;
+                runtime.active_turn = Some(ActiveTurnRuntime {
+                    turn_id: pb.barge_in_id.clone(),
+                    utterance_id: pb.utterance_id.clone(),
+                    entry_id: pb.entry_id.clone(),
+                    phase: "barge_in".to_string(),
+                    step: 0,
+                    started_at,
+                    tool: None,
+                    cancel: CancelToken::new(),
+                });
+            }
+            store
+                .append_session_event(
+                    session_id,
+                    "turn.phase",
+                    json!({
+                        "turn_id": pb.barge_in_id,
+                        "phase": "barge_in",
+                        "session_phase": "barge_in",
+                        "step": 0,
+                        "tool": null,
+                        "entry_id": pb.entry_id,
+                        "utterance_id": pb.utterance_id,
+                        "barge_in_id": pb.barge_in_id,
+                    }),
+                )
+                .map_err(store_proto_err)?;
+            store
+                .append_session_event(
+                    session_id,
+                    "barge_in.started",
+                    json!({
+                        "barge_in_id": pb.barge_in_id,
+                        "utterance_id": pb.utterance_id,
+                        "entry_id": pb.entry_id,
+                        "source": pb.source,
+                    }),
+                )
+                .map_err(store_proto_err)?;
+            self.publish_locked(inner, persona_id, session_id)?;
+            emit_local_log(
+                self,
+                LogLevel::Info,
+                "session",
+                "barge_in.started",
+                persona_id,
+                session_id,
+                vec![
+                    ("barge_in_id", json!(pb.barge_in_id)),
+                    ("utterance_id", json!(pb.utterance_id)),
+                    ("source", json!(pb.source)),
+                ],
+            );
+            let gw = Arc::clone(self);
+            let persona = persona_id.to_string();
+            let session = session_id.to_string();
+            let barge_in_id = pb.barge_in_id.clone();
+            let utterance_id = pb.utterance_id.clone();
+            let entry_id = pb.entry_id.clone();
+            tokio::spawn(async move {
+                run_barge_in(gw, persona, session, barge_in_id, utterance_id, entry_id).await;
+            });
+            return Ok(entry);
+        }
         let queue = store.list_queue(session_id).map_err(store_proto_err)?;
-        let Some(head) = queue.into_iter().find(|e| e.state == QueueState::Queued) else {
+        let Some(head) = queue
+            .into_iter()
+            .find(|e| e.state == QueueState::Queued && e.kind != "barge_in")
+        else {
             return Ok(None);
         };
         let utterance = store
@@ -879,147 +1113,1078 @@ impl Gateway {
         }))
     }
 
+    pub(crate) fn try_cancel_locked(
+        &self,
+        inner: &mut GatewayInner,
+        persona_id: &str,
+        session_id: &str,
+        reason: &str,
+        cancel_queued_group: bool,
+    ) -> Result<CancelOutcome, crate::protocol::wire::ProtocolError> {
+        let key = (persona_id.to_string(), session_id.to_string());
+        let (state, active) = match inner.sessions.get(&key) {
+            Some(rt) => (
+                rt.state.clone(),
+                rt.active_turn
+                    .as_ref()
+                    .map(|a| (a.turn_id.clone(), a.entry_id.clone(), a.cancel.clone(), a.step, a.tool.clone())),
+            ),
+            None => (SessionState::Idle, None),
+        };
+        let Some((active_turn_id, active_entry_id, cancel_token, step, tool)) = active else {
+            if matches!(state, SessionState::Idle) {
+                return Ok(CancelOutcome::no_active());
+            }
+            // Non-turn context maintenance (e.g. compaction) has no active turn.
+            return Ok(CancelOutcome::not_cancellable(
+                state.turn_id().map(str::to_string),
+                state.phase(),
+            ));
+        };
+        let turn_id = state
+            .turn_id()
+            .map(str::to_string)
+            .unwrap_or_else(|| active_turn_id.clone());
+        if matches!(
+            state,
+            SessionState::Finalizing { .. }
+                | SessionState::ExtendingContext { .. }
+                | SessionState::RebuildingContext { .. }
+                | SessionState::BargeInRecording { .. }
+                | SessionState::Compacting { .. }
+                | SessionState::Failed { .. }
+        ) {
+            return Ok(CancelOutcome::not_cancellable(Some(turn_id), state.phase()));
+        }
+        let store = self.open_store_locked(inner, persona_id)?;
+        let already_cancelling = matches!(state, SessionState::Cancelling { .. });
+        if !already_cancelling {
+            let env = TurnMachineEnv {
+                max_tool_steps: self.options.tool_step_cap,
+            };
+            match SessionMachine.step(
+                &state,
+                TurnEvent::Cancel {
+                    turn_id: turn_id.clone(),
+                },
+                &env,
+            ) {
+                StepResult::Transitioned(transition) => {
+                    let runtime = self.runtime_mut(inner, persona_id, session_id);
+                    runtime.state = transition.next.clone();
+                    if let Some(active) = runtime.active_turn.as_mut() {
+                        active.phase = "cancelling".to_string();
+                    }
+                    store
+                        .append_session_event(
+                            session_id,
+                            "turn.phase",
+                            json!({
+                                "turn_id": turn_id,
+                                "phase": "cancelling",
+                                "session_phase": "cancelling",
+                                "step": step,
+                                "tool": tool,
+                            }),
+                        )
+                        .map_err(store_proto_err)?;
+                }
+                StepResult::Rejected { reject, .. } => {
+                    let phase = state.phase();
+                    let _ = reject;
+                    return Ok(CancelOutcome::not_cancellable(Some(turn_id), phase));
+                }
+            }
+        }
+        cancel_token.cancel();
+        store
+            .append_session_event(
+                session_id,
+                "turn.cancel_requested",
+                json!({
+                    "turn_id": turn_id,
+                    "reason": reason,
+                    "already_cancelling": already_cancelling,
+                }),
+            )
+            .map_err(store_proto_err)?;
+        let mut cancelled_entries = Vec::new();
+        if cancel_queued_group {
+            if let Ok(entry) = store.get_queue_entry(&active_entry_id) {
+                if let Some(group) = entry.cancel_group.clone() {
+                    cancelled_entries = store
+                        .cancel_queue_group(session_id, &group, Some(reason))
+                        .map_err(store_proto_err)?;
+                    let ids: Vec<String> = cancelled_entries
+                        .iter()
+                        .map(|e| e.entry_id.clone())
+                        .collect();
+                    store
+                        .append_session_event(
+                            session_id,
+                            "turn.cancel_scope",
+                            json!({
+                                "turn_id": turn_id,
+                                "cancel_group": group,
+                                "cancelled_entry_ids": ids,
+                                "reason": reason,
+                            }),
+                        )
+                        .map_err(store_proto_err)?;
+                }
+            }
+        }
+        Ok(CancelOutcome {
+            turn_id: Some(turn_id),
+            accepted: true,
+            cancelled: true,
+            partial: false,
+            reason: if already_cancelling {
+                "already_cancelling".to_string()
+            } else {
+                "accepted".to_string()
+            },
+            cancelled_queue_entries: cancelled_entries,
+        })
+    }
+
     pub(crate) fn request_turn_cancel(
         &self,
         persona_id: &str,
         session_id: &str,
         reason: &str,
+        cancel_queued_group: bool,
     ) -> Result<Value, crate::protocol::wire::ProtocolError> {
+        let playback_interrupted = self.speech.interrupt_session(persona_id, session_id, reason);
         let mut inner = self.lock_inner()?;
-        let runtime = inner
-            .sessions
-            .get_mut(&(persona_id.to_string(), session_id.to_string()))
-            .ok_or_else(|| proto_err("no_active_turn", "session has no active turn"))?;
-        let Some(active) = runtime.active_turn.as_ref() else {
-            return Err(proto_err("no_active_turn", "session has no active turn"));
-        };
-        let phase = runtime.state.phase();
-        if matches!(
-            runtime.state,
-            SessionState::Finalizing { .. }
-                | SessionState::ExtendingContext { .. }
-                | SessionState::RebuildingContext { .. }
-        ) {
+        let outcome = self.try_cancel_locked(
+            &mut inner,
+            persona_id,
+            session_id,
+            reason,
+            cancel_queued_group,
+        )?;
+        if !outcome.accepted {
+            if outcome.reason == "no_active_turn" {
+                return Err(proto_err("no_active_turn", "session has no active turn"));
+            }
             return Err(proto_err(
                 "not_cancellable",
-                format!("turn phase {phase} is non-cancellable and will finish first"),
+                format!(
+                    "turn phase {} is non-cancellable and will finish first",
+                    outcome.reason
+                ),
             ));
         }
-        let turn_id = active.turn_id.clone();
-        let cancel = active.cancel.clone();
-        cancel.cancel();
+        self.publish_locked(&mut inner, persona_id, session_id)?;
+        drop(inner);
+        emit_local_log(
+            self,
+            LogLevel::Info,
+            "session",
+            "turn.cancel_requested",
+            persona_id,
+            session_id,
+            vec![
+                ("turn_id", json!(outcome.turn_id)),
+                ("reason", json!(reason)),
+                ("cancel_queued_group", json!(cancel_queued_group)),
+                ("playback_interrupted", json!(playback_interrupted)),
+                ("cancelled_queue_entries", json!(outcome.cancelled_queue_entries.len())),
+            ],
+        );
+        Ok(json!({
+            "turn_id": outcome.turn_id,
+            "cancel_requested": true,
+            "accepted": outcome.accepted,
+            "cancelled": outcome.cancelled,
+            "partial": outcome.partial,
+            "reason": outcome.reason,
+            "cancelled_queue_entries": outcome.cancelled_queue_entries,
+            "playback_interrupted": playback_interrupted,
+        }))
+    }
+
+    pub(crate) fn handle_interrupt(
+        &self,
+        persona_id: &str,
+        session_id: &str,
+        reason: &str,
+        cancel_queued_group: bool,
+    ) -> Result<Value, crate::protocol::wire::ProtocolError> {
+        let playback_interrupted = self.speech.interrupt_session(persona_id, session_id, reason);
+        let mut inner = self.lock_inner()?;
+        let outcome = self.try_cancel_locked(
+            &mut inner,
+            persona_id,
+            session_id,
+            reason,
+            cancel_queued_group,
+        )?;
         let store = self.open_store_locked(&mut inner, persona_id)?;
+        let result_json = json!({
+            "accepted": outcome.accepted,
+            "cancelled": outcome.cancelled,
+            "partial": outcome.partial,
+            "reason": outcome.reason,
+            "turn_id": outcome.turn_id,
+            "playback_interrupted": playback_interrupted,
+            "cancelled_queue_entries": outcome.cancelled_queue_entries,
+        });
         store
             .append_session_event(
                 session_id,
-                "turn.cancel_requested",
-                json!({"turn_id": turn_id, "reason": reason}),
+                "interrupt.requested",
+                json!({
+                    "accepted": outcome.accepted,
+                    "cancelled": outcome.cancelled,
+                    "partial": outcome.partial,
+                    "reason": outcome.reason,
+                    "turn_id": outcome.turn_id,
+                    "playback_interrupted": playback_interrupted,
+                    "cancelled_queue_entries": outcome.cancelled_queue_entries,
+                    "cancel_queued_group": cancel_queued_group,
+                }),
             )
             .map_err(store_proto_err)?;
         self.publish_locked(&mut inner, persona_id, session_id)?;
-        Ok(json!({"turn_id": turn_id, "cancel_requested": true}))
+        drop(inner);
+        emit_local_log(
+            self,
+            if outcome.accepted { LogLevel::Info } else { LogLevel::Warn },
+            "session",
+            "interrupt.requested",
+            persona_id,
+            session_id,
+            vec![
+                ("accepted", json!(outcome.accepted)),
+                ("partial", json!(outcome.partial)),
+                ("cancelled", json!(outcome.cancelled)),
+                ("reason", json!(outcome.reason)),
+                ("turn_id", json!(outcome.turn_id)),
+                ("playback_interrupted", json!(playback_interrupted)),
+            ],
+        );
+        Ok(result_json)
+    }
+
+    fn set_pending_switch_metadata(
+        &self,
+        store: &PersonaStore,
+        session_id: &str,
+        pending: Option<&PendingSwitch>,
+    ) -> Result<(), crate::protocol::wire::ProtocolError> {
+        let record = store.get_session(session_id).map_err(store_proto_err)?;
+        let mut metadata = record.metadata.clone();
+        match pending {
+            Some(p) => {
+                metadata.insert(
+                    "pending_switch".to_string(),
+                    json!({
+                        "to_session_id": p.to_session_id,
+                        "surface_id": p.surface_id,
+                        "source": p.source,
+                        "command_id": p.command_id,
+                        "turn_id": p.turn_id,
+                        "requested_at": now_rfc3339(),
+                    }),
+                );
+            }
+            None => {
+                metadata.remove("pending_switch");
+            }
+        }
+        store
+            .update_session_metadata(session_id, &metadata)
+            .map_err(store_proto_err)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn request_pending_switch_locked(
+        &self,
+        inner: &mut GatewayInner,
+        persona_id: &str,
+        from_session_id: &str,
+        target_session_id: &str,
+        surface_id: Option<&str>,
+        source: &str,
+        turn_id: Option<&str>,
+        conn_id: Option<&str>,
+    ) -> Result<PendingSwitch, crate::protocol::wire::ProtocolError> {
+        let store = self.open_store_locked(inner, persona_id)?;
+        store
+            .get_session(from_session_id)
+            .map_err(store_proto_err)?;
+        store
+            .get_session(target_session_id)
+            .map_err(store_proto_err)?;
+        if from_session_id == target_session_id {
+            return Err(proto_err(
+                "invalid_request",
+                "target session is the current session",
+            ));
+        }
+        {
+            let runtime = self.runtime_mut(inner, persona_id, from_session_id);
+            if runtime.pending_switch.is_some() {
+                return Err(proto_err(
+                    "switch_pending",
+                    "a session switch is already pending; wait, cancel it, or finish the turn",
+                ));
+            }
+        }
+        let command_id = format!("switch-{}", Uuid::new_v4());
+        if let Some(sid) = surface_id {
+            let surface_key = (persona_id.to_string(), sid.to_string());
+            if inner.captures.values().any(|c| {
+                c.persona_id == persona_id && c.surface_id == sid && c.session_id == from_session_id
+            }) {
+                return Err(proto_err(
+                    "capture_active",
+                    format!("surface {sid} has an active capture; abort or commit it before switching"),
+                ));
+            }
+            let state = self.surface_state_locked(inner, &store, persona_id, sid)?;
+            if matches!(state, crate::core::SurfaceState::Switching { .. }) {
+                return Err(proto_err(
+                    "surface_switching",
+                    format!("surface {sid} is already switching"),
+                ));
+            }
+            if let Ok(record) = store.get_surface(sid) {
+                if let Some(bound) = record.bound_session_id.as_deref() {
+                    if bound != from_session_id {
+                        return Err(proto_err(
+                            "surface_not_bound",
+                            format!("surface {sid} is bound to {bound}, not {from_session_id}"),
+                        ));
+                    }
+                }
+            }
+            if let crate::core::SurfaceState::Bound { session_id: bound } = &state {
+                if bound == from_session_id {
+                    if let StepResult::Transitioned(t) = crate::core::SurfaceBindingMachine.step(
+                        &state,
+                        crate::core::SurfaceEvent::Switch {
+                            to: target_session_id.to_string(),
+                            command_id: command_id.clone(),
+                        },
+                        &(),
+                    ) {
+                        inner.surface_states.insert(surface_key, t.next);
+                    }
+                }
+            }
+        }
+        let pending = PendingSwitch {
+            to_session_id: target_session_id.to_string(),
+            surface_id: surface_id.map(str::to_string),
+            source: source.to_string(),
+            command_id: command_id.clone(),
+            turn_id: turn_id.map(str::to_string),
+            conn_id: conn_id.map(str::to_string),
+        };
+        self.set_pending_switch_metadata(&store, from_session_id, Some(&pending))?;
+        {
+            let runtime = self.runtime_mut(inner, persona_id, from_session_id);
+            runtime.pending_switch = Some(pending.clone());
+        }
+        store
+            .append_session_event(
+                from_session_id,
+                "session.switch_requested",
+                json!({
+                    "from_session_id": from_session_id,
+                    "to_session_id": target_session_id,
+                    "surface_id": surface_id,
+                    "source": source,
+                    "turn_id": turn_id,
+                    "command_id": command_id,
+                    "pending": true,
+                    "persisted": true,
+                }),
+            )
+            .map_err(store_proto_err)?;
+        Ok(pending)
+    }
+
+    pub(crate) fn request_session_switch_pending(
+        &self,
+        persona_id: &str,
+        from_session_id: &str,
+        target_session_id: &str,
+        surface_id: Option<&str>,
+        conn_id: Option<&str>,
+    ) -> Result<Value, crate::protocol::wire::ProtocolError> {
+        let mut inner = self.lock_inner()?;
+        let pending = self.request_pending_switch_locked(
+            &mut inner,
+            persona_id,
+            from_session_id,
+            target_session_id,
+            surface_id,
+            "ui",
+            None,
+            conn_id,
+        )?;
+        let turn_id = inner
+            .sessions
+            .get(&(persona_id.to_string(), from_session_id.to_string()))
+            .and_then(|r| r.active_turn.as_ref().map(|a| a.turn_id.clone()));
+        self.publish_locked(&mut inner, persona_id, from_session_id)?;
+        drop(inner);
+        emit_local_log(
+            self,
+            LogLevel::Info,
+            "session",
+            "session.switch_requested",
+            persona_id,
+            from_session_id,
+            vec![
+                ("to_session_id", json!(target_session_id)),
+                ("surface_id", json!(surface_id)),
+                ("source", json!("ui")),
+                ("command_id", json!(pending.command_id)),
+            ],
+        );
+        Ok(json!({
+            "pending": true,
+            "from_session_id": from_session_id,
+            "to_session_id": target_session_id,
+            "surface_id": surface_id,
+            "turn_id": turn_id,
+            "command_id": pending.command_id,
+            "persisted": true,
+        }))
+    }
+
+    pub(crate) fn submit_barge_in(
+        self: &Arc<Self>,
+        persona_id: &str,
+        session_id: &str,
+        input: BargeInInput,
+    ) -> Result<Value, crate::protocol::wire::ProtocolError> {
+        let BargeInInput {
+            text,
+            utterance_id,
+            audio_base64,
+            media_type,
+            surface_id,
+            sample_rate,
+            channels,
+            reason,
+            cancel_queued_group,
+            cancel_group,
+        } = input;
+        let reason = reason.unwrap_or_else(|| "barge_in".to_string());
+        let input_count = [text.is_some(), utterance_id.is_some(), audio_base64.is_some()]
+            .iter()
+            .filter(|v| **v)
+            .count();
+        if input_count != 1 {
+            return Err(proto_err(
+                "invalid_request",
+                "barge_in requires exactly one of text, utterance_id, or audio_base64",
+            ));
+        }
+        let source = if text.is_some() {
+            "text"
+        } else if utterance_id.is_some() {
+            "utterance"
+        } else {
+            "audio"
+        };
+        if let Some(t) = &text {
+            if t.trim().is_empty() {
+                return Err(proto_err("invalid_request", "barge-in text must not be empty"));
+            }
+        }
+        let playback_interrupted = self.speech.interrupt_session(persona_id, session_id, &reason);
+        let barge_in_id = format!("bargein-{}", Uuid::new_v4());
+        let mut inner = self.lock_inner()?;
+        let store = self.open_store_locked(&mut inner, persona_id)?;
+        store.get_session(session_id).map_err(store_proto_err)?;
+        let (state, pending_exists, active_entry_id, active_turn_id) = {
+            let min_interval = self.options.feedback_rate_limit.as_millis() as u64;
+            let runtime = inner
+                .sessions
+                .entry((persona_id.to_string(), session_id.to_string()))
+                .or_insert_with(|| SessionRuntime::new(min_interval));
+            (
+                runtime.state.clone(),
+                runtime.pending_barge_in.is_some(),
+                runtime.active_turn.as_ref().map(|a| a.entry_id.clone()),
+                runtime.active_turn.as_ref().map(|a| a.turn_id.clone()).or_else(|| runtime.state.turn_id().map(str::to_string)),
+            )
+        };
+        if pending_exists {
+            return Err(proto_err(
+                "barge_in_pending",
+                "a barge-in is already pending for this session",
+            ));
+        }
+        if let Some(surface) = surface_id.as_deref() {
+            Self::require_surface_bound(&store, surface, session_id)?;
+        }
+        let cancellable = matches!(
+            state,
+            SessionState::Preparing { .. }
+                | SessionState::Generating { .. }
+                | SessionState::ToolPending { .. }
+                | SessionState::ToolRunning { .. }
+        );
+        let already_cancelling = matches!(state, SessionState::Cancelling { .. });
+        let non_cancellable_phase = matches!(
+            state,
+            SessionState::Finalizing { .. }
+                | SessionState::ExtendingContext { .. }
+                | SessionState::RebuildingContext { .. }
+                | SessionState::BargeInRecording { .. }
+                | SessionState::Compacting { .. }
+        );
+
+        // Create/find the barge-in utterance and its durable queue entry.
+        let (utterance, entry_id, say_text) = if let Some(t) = text {
+            let trimmed = t.trim().to_string();
+            let utt_id = format!("utt-{}", Uuid::new_v4());
+            let mut req = NewUtterance::new(utt_id.clone(), session_id.to_string());
+            req.surface_id = surface_id.clone();
+            req.status = Some(UtteranceStatus::Ready);
+            let mut meta = Map::new();
+            meta.insert("input_kind".to_string(), json!("text"));
+            meta.insert("barge_in".to_string(), json!(true));
+            req.metadata = meta;
+            store.create_utterance(req).map_err(store_proto_err)?;
+            let mut rev_meta = Map::new();
+            rev_meta.insert("origin".to_string(), json!("user_text"));
+            rev_meta.insert("input_kind".to_string(), json!("barge_in_text"));
+            store
+                .add_transcript_revision(NewTranscriptRevision {
+                    utterance_id: utt_id.clone(),
+                    kind: TranscriptRevisionKind::AgentCorrection,
+                    text: trimmed.clone(),
+                    source_model: Some("user".to_string()),
+                    source_ref: None,
+                    metadata: rev_meta,
+                })
+                .map_err(store_proto_err)?;
+            let mut enqueue = EnqueueRequest::new(session_id.to_string(), utt_id.clone(), "barge_in");
+            enqueue.cancel_group = cancel_group;
+            let mut qmeta = Map::new();
+            qmeta.insert("barge_in".to_string(), json!(true));
+            qmeta.insert("barge_in_id".to_string(), json!(barge_in_id));
+            enqueue.metadata = qmeta;
+            let entry = store.enqueue_utterance(enqueue).map_err(store_proto_err)?;
+            (store.get_utterance(&utt_id).map_err(store_proto_err)?, entry.entry_id, Some(trimmed))
+        } else if let Some(existing_id) = utterance_id {
+            let utt = store.get_utterance(&existing_id).map_err(store_proto_err)?;
+            if utt.session_id != session_id {
+                return Err(proto_err(
+                    "not_found",
+                    "barge-in utterance belongs to another session",
+                ));
+            }
+            let Some(rev_id) = utt.selected_revision_id.as_deref() else {
+                return Err(proto_err(
+                    "no_transcript",
+                    "barge-in utterance has no selected transcript yet",
+                ));
+            };
+            let rev = store
+                .get_transcript_revision(rev_id)
+                .map_err(store_proto_err)?;
+            let mut enqueue = EnqueueRequest::new(session_id.to_string(), existing_id.clone(), "barge_in");
+            enqueue.cancel_group = cancel_group;
+            let mut qmeta = Map::new();
+            qmeta.insert("barge_in".to_string(), json!(true));
+            qmeta.insert("barge_in_id".to_string(), json!(barge_in_id));
+            enqueue.metadata = qmeta;
+            let entry = store.enqueue_utterance(enqueue).map_err(store_proto_err)?;
+            (utt, entry.entry_id, Some(rev.text))
+        } else {
+            let encoded = audio_base64.unwrap_or_default();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&encoded)
+                .map_err(|e| proto_err("invalid_request", format!("invalid base64 audio: {e}")))?;
+            if bytes.len() > self.options.max_upload_bytes {
+                return Err(proto_err(
+                    "capture_too_large",
+                    format!("barge-in upload exceeds {} bytes", self.options.max_upload_bytes),
+                ));
+            }
+            let media = media_type.as_deref().unwrap_or("audio/wav");
+            let (wav_bytes, sr, ch, duration_ms) = match media {
+                "audio/wav" | "audio/x-wav" | "wav" => {
+                    let info = crate::daemons::wav::parse_wav_pcm16(&bytes)
+                        .map_err(|e| proto_err("invalid_audio", e.to_string()))?;
+                    (bytes, info.sample_rate, info.channels, info.duration_ms as u32)
+                }
+                "audio/pcm" | "pcm" => {
+                    let sr = sample_rate.ok_or_else(|| {
+                        proto_err("invalid_request", "PCM barge-in upload requires sample_rate")
+                    })?;
+                    let ch = channels.ok_or_else(|| {
+                        proto_err("invalid_request", "PCM barge-in upload requires channels")
+                    })?;
+                    if bytes.is_empty() {
+                        return Err(proto_err("empty_capture", "barge-in audio is empty"));
+                    }
+                    let wav = crate::daemons::wav::encode_wav_pcm16(sr, ch, &bytes)
+                        .map_err(|e| proto_err("invalid_audio", e.to_string()))?;
+                    let frames = (bytes.len() / (ch as usize * 2)) as u64;
+                    let dur = (frames * 1000 / u64::from(sr)) as u32;
+                    (wav, sr, ch, dur)
+                }
+                other => {
+                    return Err(proto_err(
+                        "invalid_audio",
+                        format!("unsupported media_type {other:?} (use audio/wav or audio/pcm)"),
+                    ));
+                }
+            };
+            let utt_id = format!("utt-{}", Uuid::new_v4());
+            let stored = store
+                .store_audio_artifact(&utt_id, "wav", &wav_bytes)
+                .map_err(store_proto_err)?;
+            let mut req = NewUtterance::new(utt_id.clone(), session_id.to_string());
+            req.surface_id = surface_id.clone();
+            req.duration_ms = Some(duration_ms);
+            req.sample_rate = Some(sr);
+            req.channels = Some(ch);
+            req.audio_path = Some(stored.path.clone());
+            req.audio_sha256 = Some(stored.sha256.clone());
+            req.audio_bytes = Some(stored.bytes);
+            req.status = Some(UtteranceStatus::Captured);
+            let mut meta = Map::new();
+            meta.insert("input_kind".to_string(), json!("barge_in_audio"));
+            meta.insert("barge_in".to_string(), json!(true));
+            req.metadata = meta;
+            let utt = store.create_utterance(req).map_err(store_proto_err)?;
+            let mut enqueue = EnqueueRequest::new(session_id.to_string(), utt_id.clone(), "barge_in");
+            enqueue.cancel_group = cancel_group;
+            let mut qmeta = Map::new();
+            qmeta.insert("barge_in".to_string(), json!(true));
+            qmeta.insert("barge_in_id".to_string(), json!(barge_in_id));
+            enqueue.metadata = qmeta;
+            let entry = store.enqueue_utterance(enqueue).map_err(store_proto_err)?;
+            // Quick ASR on the barge-in clip; completion (or failure) drives
+            // the pending barge-in via advance_session.
+            let _job_id = self.spawn_asr_job_locked(
+                &mut inner,
+                persona_id,
+                session_id,
+                &utt_id,
+                "quick-asr",
+                AsrJobKind::Quick,
+                None,
+                &wav_bytes,
+                "audio/wav",
+                &format!("{utt_id}.wav"),
+            )?;
+            (utt, entry.entry_id, None)
+        };
+        let utterance_id_final = utterance.utterance_id.clone();
+        {
+            let runtime = self.runtime_mut(&mut inner, persona_id, session_id);
+            runtime.pending_barge_in = Some(PendingBargeIn {
+                barge_in_id: barge_in_id.clone(),
+                utterance_id: utterance_id_final.clone(),
+                entry_id: entry_id.clone(),
+                source: source.to_string(),
+            });
+        }
+        let mut cancel_requested = false;
+        let mut cancel_outcome_entries = Vec::new();
+        let mut commit_race = "idle";
+        if cancellable {
+            let outcome = self.try_cancel_locked(
+                &mut inner,
+                persona_id,
+                session_id,
+                "barge_in",
+                cancel_queued_group,
+            )?;
+            cancel_requested = outcome.accepted;
+            cancel_outcome_entries = outcome.cancelled_queue_entries;
+            commit_race = "pre_commit_cancel";
+        } else if already_cancelling {
+            cancel_requested = true;
+            commit_race = "pre_commit_cancel";
+        } else if non_cancellable_phase {
+            commit_race = "after_commit";
+        }
+        let store = self.open_store_locked(&mut inner, persona_id)?;
+        let result = json!({
+            "barge_in_id": barge_in_id,
+            "utterance_id": utterance_id_final,
+            "entry_id": entry_id,
+            "source": source,
+            "turn_id": active_turn_id,
+            "cancel_requested": cancel_requested,
+            "turn_cancelled": false,
+            "commit_race": commit_race,
+            "queued_after_commit": commit_race == "after_commit",
+            "playback_interrupted": playback_interrupted,
+            "cancelled_queue_entries": cancel_outcome_entries,
+            "transcript_ready": say_text.is_some(),
+        });
+        store
+            .append_session_event(
+                session_id,
+                "barge_in.requested",
+                json!({
+                    "barge_in_id": barge_in_id,
+                    "utterance_id": result["utterance_id"],
+                    "entry_id": result["entry_id"],
+                    "source": source,
+                    "turn_id": result["turn_id"],
+                    "cancel_requested": cancel_requested,
+                    "queued_after_commit": result["queued_after_commit"],
+                    "commit_race": commit_race,
+                    "playback_interrupted": playback_interrupted,
+                    "cancelled_queue_entries": result["cancelled_queue_entries"],
+                    "reason": reason,
+                    "active_entry_id": active_entry_id,
+                }),
+            )
+            .map_err(store_proto_err)?;
+        self.publish_locked(&mut inner, persona_id, session_id)?;
+        drop(inner);
+        emit_local_log(
+            self,
+            LogLevel::Info,
+            "session",
+            "barge_in.requested",
+            persona_id,
+            session_id,
+            vec![
+                ("barge_in_id", json!(barge_in_id)),
+                ("source", json!(source)),
+                ("cancel_requested", json!(cancel_requested)),
+                ("commit_race", json!(commit_race)),
+                ("playback_interrupted", json!(playback_interrupted)),
+            ],
+        );
+        if commit_race == "idle" || already_cancelling {
+            // No active turn to wait for: start recording immediately if idle.
+            if commit_race == "idle" {
+                self.advance_session(persona_id, session_id);
+            }
+        }
+        Ok(result)
     }
 
     pub(crate) fn apply_pending_switch(
         self: &Arc<Self>,
         persona_id: &str,
         session_id: &str,
-        target_session_id: &str,
+        pending: PendingSwitch,
     ) {
-        let result: Result<Vec<(String, String)>, crate::protocol::wire::ProtocolError> = (|| {
+        let target_session_id = pending.to_session_id.clone();
+        let result: Result<(), crate::protocol::wire::ProtocolError> = (|| {
             let mut inner = self.lock_inner()?;
             let store = self.open_store_locked(&mut inner, persona_id)?;
-            store
-                .get_session(target_session_id)
-                .map_err(store_proto_err)?;
-            let surfaces: Vec<_> = store
-                .list_surfaces()
-                .map_err(store_proto_err)?
-                .into_iter()
-                .filter(|s| s.bound_session_id.as_deref() == Some(session_id))
-                .collect();
-            let mut switched_sessions = Vec::new();
-            for surface in surfaces {
-                let paper_state = inner
-                    .surface_states
-                    .get(&(persona_id.to_string(), surface.surface_id.clone()))
-                    .cloned()
-                    .unwrap_or_else(|| crate::core::SurfaceState::Bound {
-                        session_id: session_id.to_string(),
-                    });
-                let command_id = format!("switch-{}-{}", session_id, surface.surface_id);
-                if let StepResult::Transitioned(t) = crate::core::SurfaceBindingMachine.step(
-                    &paper_state,
-                    crate::core::SurfaceEvent::Switch {
-                        to: target_session_id.to_string(),
-                        command_id: command_id.clone(),
-                    },
-                    &(),
-                ) {
-                    let _ = crate::core::SurfaceBindingMachine.step(
-                        &t.next,
-                        crate::core::SurfaceEvent::SwitchCompleted { command_id },
-                        &(),
+            let source_exists = store.get_session(session_id).is_ok();
+            let target_exists = store.get_session(&target_session_id).is_ok();
+            let all_surfaces = store.list_surfaces().map_err(store_proto_err)?;
+            let surfaces_to_switch: Vec<String> = if !source_exists || !target_exists {
+                Vec::new()
+            } else if let Some(sid) = pending.surface_id.as_ref() {
+                vec![sid.clone()]
+            } else if pending.source == "model" {
+                all_surfaces
+                    .iter()
+                    .filter(|s| s.bound_session_id.as_deref() == Some(session_id))
+                    .map(|s| s.surface_id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut switched: Vec<(crate::store::SurfaceRecord, Option<String>)> = Vec::new();
+            let mut failure: Option<String> = None;
+            if !source_exists {
+                failure = Some(format!("source session {session_id} no longer exists"));
+            } else if !target_exists {
+                failure = Some(format!("target session {target_session_id} does not exist"));
+            } else {
+                for sid in &surfaces_to_switch {
+                    let existing = store.get_surface(sid).ok();
+                    let from_prev = existing.as_ref().and_then(|s| s.bound_session_id.clone());
+                    let state = inner
+                        .surface_states
+                        .get(&(persona_id.to_string(), sid.clone()))
+                        .cloned()
+                        .unwrap_or_else(|| match &from_prev {
+                            Some(bound) => crate::core::SurfaceState::Bound {
+                                session_id: bound.clone(),
+                            },
+                            None => crate::core::SurfaceState::Unbound,
+                        });
+                    let next_state = match &state {
+                        crate::core::SurfaceState::Bound { session_id: bound }
+                            if bound == &target_session_id =>
+                        {
+                            state.clone()
+                        }
+                        crate::core::SurfaceState::Bound { session_id: bound }
+                            if bound == session_id =>
+                        {
+                            match crate::core::SurfaceBindingMachine.step(
+                                &state,
+                                crate::core::SurfaceEvent::Switch {
+                                    to: target_session_id.clone(),
+                                    command_id: pending.command_id.clone(),
+                                },
+                                &(),
+                            ) {
+                                StepResult::Transitioned(t) => match crate::core::SurfaceBindingMachine.step(
+                                    &t.next,
+                                    crate::core::SurfaceEvent::SwitchCompleted {
+                                        command_id: pending.command_id.clone(),
+                                    },
+                                    &(),
+                                ) {
+                                    StepResult::Transitioned(done) => done.next,
+                                    StepResult::Rejected { reject, .. } => {
+                                        failure = Some(format!("surface switch rejected: {reject:?}"));
+                                        break;
+                                    }
+                                },
+                                StepResult::Rejected { reject, .. } => {
+                                    failure = Some(format!("surface switch rejected: {reject:?}"));
+                                    break;
+                                }
+                            }
+                        }
+                        crate::core::SurfaceState::Switching { from, to, command_id }
+                            if from == session_id
+                                && to == &target_session_id
+                                && command_id == &pending.command_id =>
+                        {
+                            match crate::core::SurfaceBindingMachine.step(
+                                &state,
+                                crate::core::SurfaceEvent::SwitchCompleted {
+                                    command_id: pending.command_id.clone(),
+                                },
+                                &(),
+                            ) {
+                                StepResult::Transitioned(done) => done.next,
+                                StepResult::Rejected { reject, .. } => {
+                                    failure = Some(format!("surface switch rejected: {reject:?}"));
+                                    break;
+                                }
+                            }
+                        }
+                        crate::core::SurfaceState::Unbound => {
+                            match crate::core::SurfaceBindingMachine.step(
+                                &state,
+                                crate::core::SurfaceEvent::Bind {
+                                    session_id: target_session_id.clone(),
+                                },
+                                &(),
+                            ) {
+                                StepResult::Transitioned(t) => t.next,
+                                StepResult::Rejected { reject, .. } => {
+                                    failure = Some(format!("surface bind rejected: {reject:?}"));
+                                    break;
+                                }
+                            }
+                        }
+                        other => {
+                            failure = Some(format!(
+                                "surface {sid} state {:?} is not bound to {session_id}",
+                                other
+                            ));
+                            break;
+                        }
+                    };
+                    match store.bind_surface(crate::store::BindSurfaceRequest {
+                        surface_id: sid.clone(),
+                        modality: existing
+                            .as_ref()
+                            .map(|s| s.modality.clone())
+                            .unwrap_or_else(|| "utturn".to_string()),
+                        owner_agent: existing.as_ref().and_then(|s| s.owner_agent.clone()),
+                        session_id: target_session_id.clone(),
+                        metadata: existing
+                            .as_ref()
+                            .map(|s| s.metadata.clone())
+                            .unwrap_or_default(),
+                    }) {
+                        Ok(record) => {
+                            inner.surface_states.insert(
+                                (persona_id.to_string(), sid.clone()),
+                                next_state,
+                            );
+                            switched.push((record, from_prev));
+                        }
+                        Err(err) => {
+                            failure = Some(err.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+            // Roll back any already-switched surfaces and pending surface
+            // Switching states on failure; no half-bound surface state.
+            if failure.is_some() {
+                for (record, prev) in switched.iter().rev() {
+                    if let Some(prev_session) = prev {
+                        let _ = store.bind_surface(crate::store::BindSurfaceRequest {
+                            surface_id: record.surface_id.clone(),
+                            modality: record.modality.clone(),
+                            owner_agent: record.owner_agent.clone(),
+                            session_id: prev_session.clone(),
+                            metadata: record.metadata.clone(),
+                        });
+                        inner.surface_states.insert(
+                            (persona_id.to_string(), record.surface_id.clone()),
+                            crate::core::SurfaceState::Bound {
+                                session_id: prev_session.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+            let key = (persona_id.to_string(), session_id.to_string());
+            if let Some(rt) = inner.sessions.get_mut(&key) {
+                if rt
+                    .pending_switch
+                    .as_ref()
+                    .map(|p| p.command_id == pending.command_id)
+                    .unwrap_or(false)
+                {
+                    rt.pending_switch = None;
+                }
+                if failure.is_some() {
+                    for sid in &surfaces_to_switch {
+                        let surface_key = (persona_id.to_string(), sid.clone());
+                        let state = inner.surface_states.get(&surface_key).cloned();
+                        if let Some(crate::core::SurfaceState::Switching { command_id, .. }) = state {
+                            if command_id == pending.command_id {
+                                inner.surface_states.insert(
+                                    surface_key,
+                                    crate::core::SurfaceState::Bound {
+                                        session_id: session_id.to_string(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = self.set_pending_switch_metadata(
+                &store,
+                session_id,
+                if failure.is_some() { None } else { None },
+            );
+            let mut publish_sessions: Vec<(String, String)> = Vec::new();
+            match failure {
+                None => {
+                    let surfaces_json: Vec<Value> = switched
+                        .iter()
+                        .map(|(r, prev)| {
+                            json!({
+                                "surface_id": r.surface_id,
+                                "from_session_id": prev,
+                                "to_session_id": target_session_id,
+                            })
+                        })
+                        .collect();
+                    if source_exists {
+                        store
+                            .append_session_event(
+                                session_id,
+                                "session.switch_applied",
+                                json!({
+                                    "from_session_id": session_id,
+                                    "to_session_id": target_session_id,
+                                    "surface_id": pending.surface_id,
+                                    "surfaces": surfaces_json,
+                                    "source": pending.source,
+                                    "turn_id": pending.turn_id,
+                                }),
+                            )
+                            .map_err(store_proto_err)?;
+                    }
+                    publish_sessions.push((persona_id.to_string(), session_id.to_string()));
+                    if target_exists {
+                        publish_sessions.push((persona_id.to_string(), target_session_id.clone()));
+                    }
+                    for (persona, session) in &publish_sessions {
+                        self.publish_locked(&mut inner, persona, session)?;
+                    }
+                    if let Some(conn_id) = pending.conn_id.as_ref() {
+                        inner
+                            .connection_switches
+                            .insert(conn_id.clone(), (persona_id.to_string(), target_session_id.clone()));
+                    }
+                    emit_local_log(
+                        self,
+                        LogLevel::Info,
+                        "session",
+                        "session.switch_applied",
+                        persona_id,
+                        session_id,
+                        vec![
+                            ("to_session_id", json!(target_session_id)),
+                            ("surface_id", json!(pending.surface_id)),
+                            ("source", json!(pending.source)),
+                            ("surfaces_switched", json!(switched.len())),
+                        ],
                     );
                 }
-                store
-                    .bind_surface(crate::store::BindSurfaceRequest {
-                        surface_id: surface.surface_id.clone(),
-                        modality: surface.modality.clone(),
-                        owner_agent: surface.owner_agent.clone(),
-                        session_id: target_session_id.to_string(),
-                        metadata: surface.metadata.clone(),
-                    })
-                    .map_err(store_proto_err)?;
-                inner.surface_states.insert(
-                    (persona_id.to_string(), surface.surface_id.clone()),
-                    crate::core::SurfaceState::Bound {
-                        session_id: target_session_id.to_string(),
-                    },
-                );
-                switched_sessions.push((persona_id.to_string(), target_session_id.to_string()));
-                switched_sessions.push((persona_id.to_string(), session_id.to_string()));
+                Some(error) => {
+                    if source_exists {
+                        let _ = store.append_session_event(
+                            session_id,
+                            "session.switch_failed",
+                            json!({
+                                "from_session_id": session_id,
+                                "to_session_id": target_session_id,
+                                "surface_id": pending.surface_id,
+                                "source": pending.source,
+                                "turn_id": pending.turn_id,
+                                "error": error,
+                            }),
+                        );
+                    }
+                    for (persona, session) in &publish_sessions {
+                        let _ = self.publish_locked(&mut inner, persona, session);
+                    }
+                    if source_exists {
+                        let _ = self.publish_locked(&mut inner, persona_id, session_id);
+                        if target_exists {
+                            let _ = self.publish_locked(&mut inner, persona_id, &target_session_id);
+                        }
+                    }
+                    emit_local_log(
+                        self,
+                        LogLevel::Warn,
+                        "session",
+                        "session.switch_failed",
+                        persona_id,
+                        session_id,
+                        vec![
+                            ("to_session_id", json!(target_session_id)),
+                            ("error", json!(error)),
+                        ],
+                    );
+                }
             }
-            store
-                .append_session_event(
-                    session_id,
-                    "session.switch_applied",
-                    json!({
-                        "from_session_id": session_id,
-                        "to_session_id": target_session_id,
-                    }),
-                )
-                .map_err(store_proto_err)?;
-            switched_sessions.sort();
-            switched_sessions.dedup();
-            for (persona, session) in &switched_sessions {
-                self.publish_locked(&mut inner, persona, session)?;
-            }
-            Ok(switched_sessions)
+            Ok(())
         })();
-        match result {
-            Ok(_) => {
-                emit_local_log(
-                    self,
-                    LogLevel::Info,
-                    "session",
-                    "session.switch_applied",
-                    persona_id,
-                    session_id,
-                    vec![("to_session_id", json!(target_session_id))],
-                );
-            }
-            Err(err) => {
-                emit_local_log(
-                    self,
-                    LogLevel::Warn,
-                    "session",
-                    "session.switch_failed",
-                    persona_id,
-                    session_id,
-                    vec![("to_session_id", json!(target_session_id)), ("error", json!(err.message))],
-                );
-            }
+        if let Err(err) = result {
+            emit_local_log(
+                self,
+                LogLevel::Warn,
+                "session",
+                "session.switch_failed",
+                persona_id,
+                session_id,
+                vec![("to_session_id", json!(target_session_id)), ("error", json!(err.message))],
+            );
         }
     }
 }
@@ -1211,7 +2376,7 @@ async fn finalize_turn_success(
     entry_id: &str,
     success: AttemptSuccess,
 ) {
-    let mut pending_switch = None;
+    let mut pending_switch: Option<PendingSwitch> = None;
     let result: Result<(), crate::protocol::wire::ProtocolError> = (|| {
         let mut inner = gw.lock_inner()?;
         let store = gw.open_store_locked(&mut inner, persona_id)?;
@@ -1257,8 +2422,8 @@ async fn finalize_turn_success(
             ("context_rev", json!(success.context_rev)),
         ],
     );
-    if let Some(target) = pending_switch {
-        gw.apply_pending_switch(persona_id, session_id, &target);
+    if let Some(pending) = pending_switch {
+        gw.apply_pending_switch(persona_id, session_id, pending);
     }
     gw.advance_session(persona_id, session_id);
 }
@@ -1273,6 +2438,7 @@ async fn finalize_turn_failure(
 ) {
     gw.speech
         .interrupt_session(persona_id, session_id, "turn_failed");
+    let mut pending_switch: Option<PendingSwitch> = None;
     let result: Result<(), crate::protocol::wire::ProtocolError> = (|| {
         {
             let mut inner = gw.lock_inner()?;
@@ -1284,6 +2450,12 @@ async fn finalize_turn_failure(
                         Some(&format!("turn failed: {}", error.code)),
                     );
                 }
+            }
+            if let Some(runtime) = inner
+                .sessions
+                .get_mut(&(persona_id.to_string(), session_id.to_string()))
+            {
+                pending_switch = runtime.pending_switch.take();
             }
             let status = if error.cancelled {
                 TurnStatus::Cancelled
@@ -1365,7 +2537,341 @@ async fn finalize_turn_failure(
             ("error", json!(error.message)),
         ],
     );
+    if let Some(pending) = pending_switch {
+        gw.apply_pending_switch(persona_id, session_id, pending);
+    }
     gw.advance_session(persona_id, session_id);
+}
+
+async fn run_barge_in(
+    gw: Arc<Gateway>,
+    persona_id: String,
+    session_id: String,
+    barge_in_id: String,
+    utterance_id: String,
+    entry_id: String,
+) {
+    let store = match gw.store_arc(&persona_id) {
+        Ok(store) => store,
+        Err(err) => {
+            emit_local_log(
+                &gw,
+                LogLevel::Error,
+                "session",
+                "barge_in.failed",
+                &persona_id,
+                &session_id,
+                vec![("barge_in_id", json!(barge_in_id)), ("error", json!(err.message))],
+            );
+            let _ = gw.apply_turn_event(
+                &persona_id,
+                &session_id,
+                TurnEvent::Fail {
+                    turn_id: Some(barge_in_id.clone()),
+                    reason: err.message,
+                },
+            );
+            let _ = gw.apply_turn_event(&persona_id, &session_id, TurnEvent::Recover);
+            gw.clear_active_turn(&persona_id, &session_id);
+            gw.advance_session(&persona_id, &session_id);
+            return;
+        }
+    };
+    let transcript = store
+        .get_utterance(&utterance_id)
+        .ok()
+        .and_then(|u| u.selected_revision_id)
+        .and_then(|rid| store.get_transcript_revision(&rid).ok())
+        .map(|r| r.text)
+        .unwrap_or_default();
+    let session_record = store.get_session(&session_id).ok();
+    let base_history = store.read_history(&session_id).unwrap_or_default();
+    let base_rev = session_record.as_ref().map(|s| s.context_rev).unwrap_or(0);
+    let mut records = base_history.clone();
+    let mut meta = Map::new();
+    meta.insert("barge_in_id".to_string(), json!(barge_in_id));
+    meta.insert("utterance_id".to_string(), json!(utterance_id));
+    records.push(HistoryRecord::barge_in(
+        transcript.clone(),
+        Some(utterance_id.clone()),
+        meta,
+    ));
+    let system_text = session_record
+        .as_ref()
+        .and_then(|s| read_session_text_file(&store, &s.system_path).ok())
+        .unwrap_or_default();
+    let ephemeral = EphemeralTurnContext {
+        include_line_discipline: false,
+        ..Default::default()
+    };
+    let token_count = match CanonicalHistoryRenderer::render_request(
+        "chat",
+        &system_text,
+        &records,
+        &ephemeral,
+        None,
+        Vec::new(),
+        sampling_from_config(&gw.config, "chat"),
+    ) {
+        Ok(req) => gw
+            .backend
+            .count_chat_input(ChatCountRequest::from(&req))
+            .await
+            .ok()
+            .map(|c| c.min(u32::MAX as u64) as u32),
+        Err(_) => None,
+    };
+    let next_rev = base_rev.saturating_add(1);
+    let checkpoint = checkpoint_name(&session_id, next_rev);
+    let mut commit_meta = Map::new();
+    commit_meta.insert("barge_in_id".to_string(), json!(barge_in_id));
+    commit_meta.insert("utterance_id".to_string(), json!(utterance_id));
+    let commit = store.commit_context_rev(crate::store::CommitContextRequest {
+        session_id: session_id.clone(),
+        kind: crate::store::ContextRevisionKind::BargeIn,
+        records,
+        token_count,
+        loom_checkpoint: Some(checkpoint.clone()),
+        metadata: commit_meta,
+    });
+    let revision = match commit {
+        Ok(rev) => rev,
+        Err(err) => {
+            let message = err.to_string();
+            if let Ok(mut inner) = gw.lock_inner() {
+                if let Ok(store) = gw.open_store_locked(&mut inner, &persona_id) {
+                    if let Ok(entry) = store.get_queue_entry(&entry_id) {
+                        if matches!(entry.state, QueueState::Queued | QueueState::Active) {
+                            let _ = store.cancel_queue_entry(&entry_id, Some("barge_in_commit_failed"));
+                        }
+                    }
+                    let _ = store.append_session_event(
+                        &session_id,
+                        "barge_in.failed",
+                        json!({
+                            "barge_in_id": barge_in_id,
+                            "utterance_id": utterance_id,
+                            "entry_id": entry_id,
+                            "reason": "context_commit_failed",
+                            "error": message,
+                        }),
+                    );
+                    let _ = store.append_session_event(
+                        &session_id,
+                        "error",
+                        json!({
+                            "source": "barge_in",
+                            "barge_in_id": barge_in_id,
+                            "code": "context_commit_failed",
+                            "message": message,
+                        }),
+                    );
+                }
+                let _ = gw.publish_locked(&mut inner, &persona_id, &session_id);
+            }
+            let _ = gw.apply_turn_event(
+                &persona_id,
+                &session_id,
+                TurnEvent::Fail {
+                    turn_id: Some(barge_in_id.clone()),
+                    reason: message.clone(),
+                },
+            );
+            let _ = gw.apply_turn_event(&persona_id, &session_id, TurnEvent::Recover);
+            gw.clear_active_turn(&persona_id, &session_id);
+            emit_local_log(
+                &gw,
+                LogLevel::Error,
+                "session",
+                "barge_in.failed",
+                &persona_id,
+                &session_id,
+                vec![
+                    ("barge_in_id", json!(barge_in_id)),
+                    ("error", json!(message)),
+                ],
+            );
+            gw.advance_session(&persona_id, &session_id);
+            return;
+        }
+    };
+    let _ = gw.append_event(
+        &persona_id,
+        &session_id,
+        "barge_in.recorded",
+        json!({
+            "barge_in_id": barge_in_id,
+            "utterance_id": utterance_id,
+            "context_rev": revision.context_rev,
+            "user_text": transcript,
+        }),
+    );
+    let _ = gw.apply_turn_event(
+        &persona_id,
+        &session_id,
+        TurnEvent::BargeInCommitted {
+            barge_in_id: barge_in_id.clone(),
+            context_rev: revision.context_rev,
+        },
+    );
+    match run_extension_ack(&gw, &persona_id, &session_id, revision.context_rev).await {
+        Ok(pin) => {
+            let _ = gw.append_event(
+                &persona_id,
+                &session_id,
+                "checkpoint.pinned",
+                json!({
+                    "barge_in_id": barge_in_id,
+                    "context_rev": pin.context_rev,
+                    "checkpoint": pin.checkpoint,
+                    "position": pin.position,
+                }),
+            );
+            let _ = gw.apply_turn_event(
+                &persona_id,
+                &session_id,
+                TurnEvent::ContextExtended {
+                    turn_id: barge_in_id.clone(),
+                },
+            );
+        }
+        Err(extension_error) => {
+            emit_local_log(
+                &gw,
+                LogLevel::Warn,
+                "context",
+                "context.extension_failed",
+                &persona_id,
+                &session_id,
+                vec![
+                    ("barge_in_id", json!(barge_in_id)),
+                    ("context_rev", json!(revision.context_rev)),
+                    ("error", json!(extension_error)),
+                ],
+            );
+            let _ = gw.apply_turn_event(
+                &persona_id,
+                &session_id,
+                TurnEvent::NeedRebuild {
+                    reason: format!("barge-in context extension failed: {extension_error}"),
+                },
+            );
+            let _ = gw.append_event(
+                &persona_id,
+                &session_id,
+                "context.rebuilding",
+                json!({
+                    "barge_in_id": barge_in_id,
+                    "context_rev": revision.context_rev,
+                    "reason": extension_error,
+                }),
+            );
+            match rebuild_context(
+                &gw,
+                &persona_id,
+                &session_id,
+                &barge_in_id,
+                revision.context_rev,
+                &extension_error,
+            )
+            .await
+            {
+                Ok(pin) => {
+                    let _ = gw.append_event(
+                        &persona_id,
+                        &session_id,
+                        "context.rebuilt",
+                        json!({
+                            "barge_in_id": barge_in_id,
+                            "context_rev": pin.context_rev,
+                            "checkpoint": pin.checkpoint,
+                            "position": pin.position,
+                        }),
+                    );
+                    let _ = gw.append_event(
+                        &persona_id,
+                        &session_id,
+                        "checkpoint.pinned",
+                        json!({
+                            "barge_in_id": barge_in_id,
+                            "context_rev": pin.context_rev,
+                            "checkpoint": pin.checkpoint,
+                            "position": pin.position,
+                        }),
+                    );
+                    let _ = gw.apply_turn_event(&persona_id, &session_id, TurnEvent::Rebuilt);
+                }
+                Err(rebuild_error) => {
+                    let _ = gw.append_event(
+                        &persona_id,
+                        &session_id,
+                        "context.rebuild_failed",
+                        json!({
+                            "barge_in_id": barge_in_id,
+                            "context_rev": revision.context_rev,
+                            "error": rebuild_error,
+                        }),
+                    );
+                    emit_local_log(
+                        &gw,
+                        LogLevel::Error,
+                        "context",
+                        "context.rebuild_failed",
+                        &persona_id,
+                        &session_id,
+                        vec![
+                            ("barge_in_id", json!(barge_in_id)),
+                            ("error", json!(rebuild_error)),
+                        ],
+                    );
+                    let _ = gw.apply_turn_event(
+                        &persona_id,
+                        &session_id,
+                        TurnEvent::Fail {
+                            turn_id: Some(barge_in_id.clone()),
+                            reason: format!("context rebuild failed: {rebuild_error}"),
+                        },
+                    );
+                    let _ = gw.apply_turn_event(&persona_id, &session_id, TurnEvent::Recover);
+                }
+            }
+        }
+    }
+    // The barge-in utterance is consumed by the half-turn record; its queue
+    // entry does not produce a normal response turn.
+    if let Ok(mut inner) = gw.lock_inner() {
+        if let Ok(store) = gw.open_store_locked(&mut inner, &persona_id) {
+            if let Ok(entry) = store.get_queue_entry(&entry_id) {
+                if matches!(entry.state, QueueState::Queued | QueueState::Active) {
+                    let _ = store.cancel_queue_entry(&entry_id, Some("barge_in_recorded"));
+                }
+            }
+        }
+        let _ = gw.publish_locked(&mut inner, &persona_id, &session_id);
+    }
+    gw.clear_active_turn(&persona_id, &session_id);
+    let pending_switch = gw.lock_inner().ok().and_then(|mut inner| {
+        inner
+            .sessions
+            .get_mut(&(persona_id.clone(), session_id.clone()))
+            .and_then(|r| r.pending_switch.take())
+    });
+    emit_local_log(
+        &gw,
+        LogLevel::Info,
+        "session",
+        "barge_in.recorded",
+        &persona_id,
+        &session_id,
+        vec![
+            ("barge_in_id", json!(barge_in_id)),
+            ("context_rev", json!(revision.context_rev)),
+        ],
+    );
+    if let Some(pending) = pending_switch {
+        gw.apply_pending_switch(&persona_id, &session_id, pending);
+    }
+    gw.advance_session(&persona_id, &session_id);
 }
 
 struct StreamFailure {
@@ -1878,38 +3384,34 @@ async fn dispatch_tool(
             if target == session_id {
                 return tool_error("invalid_target", "target session is the current session");
             }
-            let store = match gw.store_arc(persona_id) {
-                Ok(store) => store,
-                Err(err) => return tool_error("internal", &err.message),
-            };
-            if let Err(err) = store.get_session(target) {
-                return tool_error("not_found", &err.to_string());
-            }
             if let Ok(mut inner) = gw.lock_inner() {
-                let runtime = gw.runtime_mut(&mut inner, persona_id, session_id);
-                runtime.pending_switch = Some(target.to_string());
-                if let Ok(store) = gw.open_store_locked(&mut inner, persona_id) {
-                    let _ = store.append_session_event(
-                        session_id,
-                        "session.switch_requested",
-                        json!({
-                            "turn_id": turn_id,
-                            "from_session_id": session_id,
-                            "to_session_id": target,
-                        }),
-                    );
+                match gw.request_pending_switch_locked(
+                    &mut inner,
+                    persona_id,
+                    session_id,
+                    target,
+                    None,
+                    "model",
+                    Some(turn_id),
+                    None,
+                ) {
+                    Ok(_pending) => {
+                        let _ = gw.publish_locked(&mut inner, persona_id, session_id);
+                        ToolDispatchOutcome {
+                            result: json!({
+                                "ok": true,
+                                "target_session_id": target,
+                                "applied": "after_turn",
+                            }),
+                            status: "ok",
+                            finish: None,
+                            updated_transcript: None,
+                        }
+                    }
+                    Err(err) => tool_error(&err.code, &err.message),
                 }
-                let _ = gw.publish_locked(&mut inner, persona_id, session_id);
-            }
-            ToolDispatchOutcome {
-                result: json!({
-                    "ok": true,
-                    "target_session_id": target,
-                    "applied": "after_turn",
-                }),
-                status: "ok",
-                finish: None,
-                updated_transcript: None,
+            } else {
+                tool_error("internal", "gateway state poisoned")
             }
         }
         "feedback.emit" => {
@@ -2133,19 +3635,30 @@ async fn execute_turn_attempt(
     };
     let request = resolve_chat_request(gw, session_id, context_rev_at_start, request);
     let count_request = ChatCountRequest::from(&request);
-    let input_tokens = match gw
-        .backend
-        .count_chat_input(count_request)
-        .await
-    {
-        Ok(count) => count,
-        Err(err) => {
-            return Err(classify_stream_failure(
-                gw,
-                persona_id,
-                session_id,
-                stream_failure_from_loom(err),
-            ));
+    let count_deadline = tokio::time::Instant::now() + gw.options.turn_timeout;
+    let input_tokens = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return Err(AttemptFailure::Turn(TurnError::cancelled()));
+        }
+        res = tokio::time::timeout_at(count_deadline, gw.backend.count_chat_input(count_request)) => {
+            match res {
+                Err(_) => {
+                    return Err(AttemptFailure::Turn(TurnError::new(
+                        "input_tokens_timeout",
+                        "input token count timed out",
+                    )));
+                }
+                Ok(Ok(count)) => count,
+                Ok(Err(err)) => {
+                    return Err(classify_stream_failure(
+                        gw,
+                        persona_id,
+                        session_id,
+                        stream_failure_from_loom(err),
+                    ));
+                }
+            }
         }
     };
     let _ = gw.append_event(
@@ -2506,6 +4019,26 @@ async fn execute_turn_attempt(
                     &ctx.voice_ctx,
                 )
                 .await;
+                let tool_was_cancelled = outcome.status == "error"
+                    && outcome.result["error"]["code"] == "cancelled";
+                if cancel.is_cancelled() || tool_was_cancelled {
+                    // The turn was cancelled while the tool job was running;
+                    // discard the tool result and let the failure finalizer
+                    // emit turn.cancelled without invalid phase transitions.
+                    let _ = gw.append_event(
+                        persona_id,
+                        session_id,
+                        "tool.finished",
+                        json!({
+                            "turn_id": turn_id,
+                            "call_id": call_id,
+                            "tool": call.function.name,
+                            "status": "cancelled",
+                            "result": outcome.result,
+                        }),
+                    );
+                    return Err(AttemptFailure::Turn(TurnError::cancelled()));
+                }
                 if let Some(updated) = outcome.updated_transcript.clone() {
                     ctx.current_transcript = updated;
                 }

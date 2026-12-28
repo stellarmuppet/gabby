@@ -158,6 +158,7 @@ rust_test(
         "//src:gabby",
         "@crates//base64",
         "@crates//futures-util",
+        "@crates//rusqlite",
         "@crates//serde_json",
         "@crates//tempfile",
         "@crates//tokio",

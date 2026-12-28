@@ -146,22 +146,41 @@ impl ConnectionHandler {
     }
 
     fn filter_event(&self, incoming: &GatewayEvent) -> Option<ServerMessage> {
-        let mut attachment = self.attachment.lock().ok()?;
-        let attachment = attachment.as_mut()?;
-        if attachment.persona_id != incoming.persona_id {
-            return None;
+        let mut switch_applied = false;
+        let response = {
+            let mut guard = self.attachment.lock().ok()?;
+            let attachment = guard.as_mut()?;
+            if attachment.persona_id != incoming.persona_id {
+                return None;
+            }
+            if attachment.session_id != incoming.event.session_id {
+                return None;
+            }
+            if incoming.live_only {
+                Some(ServerMessage::event(incoming.event.clone()))
+            } else {
+                if incoming.event.rev <= attachment.last_sent_rev {
+                    return None;
+                }
+                attachment.last_sent_rev = incoming.event.rev;
+                switch_applied = incoming.event.event_type == "session.switch_applied";
+                Some(ServerMessage::event(incoming.event.clone()))
+            }
+        };
+        if switch_applied {
+            // Deferred UI session.switch completed: move this connection's
+            // lock to the target session after delivering the switch event.
+            if let Some((persona, session)) = self.gateway.take_connection_switch(&self.conn_id) {
+                if let Ok(mut guard) = self.attachment.lock() {
+                    *guard = Some(Attachment {
+                        persona_id: persona,
+                        session_id: session,
+                        last_sent_rev: 0,
+                    });
+                }
+            }
         }
-        if attachment.session_id != incoming.event.session_id {
-            return None;
-        }
-        if incoming.live_only {
-            return Some(ServerMessage::event(incoming.event.clone()));
-        }
-        if incoming.event.rev <= attachment.last_sent_rev {
-            return None;
-        }
-        attachment.last_sent_rev = incoming.event.rev;
-        Some(ServerMessage::event(incoming.event.clone()))
+        response
     }
 
     fn on_disconnect(&self) {

@@ -95,6 +95,12 @@
       <input id="turn-text" placeholder="Type a user turn (text utterance)" style="flex:1;min-width:240px">
       <button id="send-turn-text">Send turn</button>
       <button id="cancel-turn" disabled>Cancel turn</button>
+      <button id="interrupt-turn">Interrupt</button>
+      <label class="muted"><input id="cancel-queued-group" type="checkbox"> also cancel queued group</label>
+    </div>
+    <div class="row">
+      <input id="barge-in-text" placeholder="Barge-in utterance (cancels active turn, records half-turn)" style="flex:1;min-width:240px">
+      <button id="barge-in-send">Barge in</button>
     </div>
     <div id="turn-detail" class="muted">No active turn.</div>
     <h3>Last final response</h3>

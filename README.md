@@ -5,36 +5,26 @@ interaction with a local LLM (`chat` alias via `loom-serve`) and utterance-level
 speech models. It is an owned `stellarmuppet` project, written in Rust as a
 single unified Bazel codebase laid out like a C++ project.
 
-Current status: **M4 turn loop + full debug UI** done after **M0 foundation**,
-**M1 persona/session store**, **M2 Loom backend + control codec**, and **M3
-utturn input/protocol/debug UI shell** (epic `sw-ec0`, `sw-ec0.1`–`sw-ec0.5`):
-M0 dependency gate/config/home/JSONL logging/CLI/state-machine harness; M1
-per-persona SQLite store (in-database schema version + `gabby db upgrade`,
-daemon hard-fail), session files/snapshots, history/log v1 records,
-utterances/revisions/artifacts, durable queue, context revisions,
-fork/bootstrap/checkpoint hooks, recovery; M2 `LoomBackend` port + HTTP/SSE
-adapter, logical model aliases, canonical history renderer, cache/checkpoint
-manager with explicit `RebuildingContext`, schema-driven streaming
-control-channel codec, fake Loom fixture, `gabby health`; M3 public protocol
-gateway (HTTP/WS/SSE `:8090` + Unix socket), public-protocol debug UI shell,
-surface/capture state machines (`utturn` capture/upload → WAV → quick ASR,
-quality ASR command), immutable transcript revisions/selection, durable queue
-commands, ASR job machine/timeouts/cancel, live events/replay; M4 session/turn/
-context state machine + queue consumption, ephemeral prompt assembly
-(system/turn_suffix/TurnSignal/line discipline/history/tools/current
-utterance), streaming model generation decoded through the inner-most control
-codec, validated canonical outcomes (speak/silence/voice/earcon/feedback/
-close-audio), typed tool dispatch (`utterance.quality_transcribe`,
-`utterance.revise_transcript`, `session.switch`, `feedback.emit`,
-`earcon.play`, `turn.finish`) with structured tool error results, feedback cue
-catalog + automatic rate-limited progress cues + spoken TTS, TTS interaction/
-speech actor emitting live playback events overlapping context maintenance,
-canonical turn commit + snapshots, caller-side `<context-ack/>` extension hack
-+ checkpoint pin/rebuild fallback, cooperative `turn_cancel`, `turn_text`
-command, and full debug-quality web UI knobs (turn send/cancel, response/
-voice/earcon/feedback/silence display, TTS WebAudio playback, feedback catalog
-editor, session settings, fork/bootstrap, context stats/log tail, raw
-inspector). The design snapshot is `docs/design.md`;
+Current status: **M5 barge-in/cancel/switch/fork** done after **M0 foundation**,
+**M1 persona/session store**, **M2 Loom backend + control codec**, **M3
+utturn input/protocol/debug UI shell**, and **M4 turn loop + full debug UI**
+(epic `sw-ec0`, `sw-ec0.1`–`sw-ec0.6`). M4 delivered the `SessionMachine` turn/
+context loop, ephemeral prompt assembly, inner-most control decoding, validated
+canonical outcomes, typed tools + structured tool errors, feedback catalog +
+automatic cues + spoken TTS, independent TTS speech actor with live playback,
+canonical turn commit/snapshots, caller-side `<context-ack/>` extension +
+checkpoint pin/rebuild fallback, `turn_cancel`, and full public-protocol debug
+UI. M5 adds cooperative cancellation scopes (`Cancel`/`Cancelling`, turn +
+durable queued-group cancel, partial/rejected interrupt results, playback
+interrupt, stale-job rejection), `<interrupt>` and `barge_in` (text/existing
+utterance/audio upload with quick ASR; preserved `barge_in` half-turn record
+with explicit pre-commit vs after-commit race, cancel-group cancellation,
+extension/pin/rebuild), finish-turn session switching for model tool and UI
+(persisted pending switch, pure surface `Switching` transaction with atomic
+bind/rollback, connection lock move, observer events, cancel-before-switch),
+fork-at-any-context-rev and context-blob/summary bootstrap wired to protocol/
+CLI/UI, multi-persona attach/switching, and UI controls for interrupt/barge-in/
+pending switch/fork. M6 compaction/budgeting and M7 packaging remain.The design snapshot is `docs/design.md`;
 the canonical design lives in the workspace at
 `/home/stella/media-hub-ws/docs/design/gabby.md`.
 
@@ -164,6 +154,9 @@ Canonical log record schema (`logs/gabbyd.jsonl`, `v: 1`): RFC3339 `ts`,
 - [docs/protocol-gateway.md](docs/protocol-gateway.md) — M3 public protocol
   (HTTP/WS/SSE + Unix socket), SessionView/attach/replay, capture/queue/ASR
   commands, surface/capture state machines, debug web UI
+- [docs/barge-in-switching.md](docs/barge-in-switching.md) — M5 cooperative
+  cancellation, interrupt/barge-in races, finish-turn session switching,
+  fork/bootstrap, multi-persona, UI, tests/live smoke
 - [docs/turn-loop.md](docs/turn-loop.md) — M4 turn/context state machine, queue
   consumption, prompt assembly, control/tool outcomes, feedback catalog, TTS
   speech actor, `<context-ack/>` extension/rebuild, full debug UI

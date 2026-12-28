@@ -5,7 +5,9 @@ Created 2026-12-27 as the fresh owned repo `stellarmuppet/gabby`
 persona/session store (`sw-ec0.2`), M2 Loom backend port + control-channel
 codec (`sw-ec0.3`), M3 public protocol gateway + utturn capture/ASR + debug UI
 shell (`sw-ec0.4`), and M4 turn loop + control/tool integration + feedback +
-TTS speech actor + context commit/extension + full debug UI (`sw-ec0.5`).
+TTS speech actor + context commit/extension + full debug UI (`sw-ec0.5`), and
+M5 cooperative cancel/interrupt/barge-in + finish-turn switch + fork/bootstrap/
+persona switching (`sw-ec0.6`).
 
 ## Layout
 
@@ -19,7 +21,8 @@ src/                                      unified Rust library `//src:gabby`
   config/                                 settings (config.toml/aliases), home layout, JSONL logging
   core/                                   state-machine trait, exhaustive harness, JobMachine,
                                           SurfaceBindingMachine, CaptureMachine, SessionMachine,
-                                          feedback catalog/throttle, outcome validation
+                                          feedback catalog/throttle, outcome validation,
+                                          Cancelling/BargeInRecording/Compacting seam
   control/                                schema-driven v1 control-channel codec, line discipline
   protocol/                               v1 history/session-log JSONL record schemas; public protocol later
   store/                                  persona SQLite schema/migrations, session files/snapshots,
@@ -29,7 +32,7 @@ src/                                      unified Rust library `//src:gabby`
   daemons/                                gateway transport, session turn runner, speech actor,
                                           capture/WAV helpers
 bin/                                      `gabbyd` gateway daemon + `gabby` admin/inspection/health CLI
-tests/                                    state-machine/store/control/loom/daemons/gateway/turn tests + skeleton test
+tests/                                    state-machine/store/control/loom/daemons/gateway/turn/M5 tests + skeleton test
 web/                                      debug-quality UI shell (public protocol only: /v1/ws)
 docs/                                     design snapshot, build, state-machines, skeleton notes
 scripts/ci.sh                             Bazel build/test + version smoke checks

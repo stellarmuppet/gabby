@@ -27,6 +27,9 @@ fn states() -> Vec<SessionState> {
         },
         SessionState::Finalizing { turn_id: "t1".into() },
         SessionState::ExtendingContext { turn_id: "t1".into(), context_rev: 3 },
+        SessionState::Cancelling { turn_id: "t1".into() },
+        SessionState::BargeInRecording { barge_in_id: "b1".into() },
+        SessionState::Compacting { kind: "cooperative".into() },
         SessionState::RebuildingContext {
             reason: "cache miss".into(),
             turn_id: Some("t1".into()),
@@ -67,6 +70,18 @@ fn events() -> Vec<TurnEvent> {
         TurnEvent::ContextCommitted { turn_id: "t9".into(), context_rev: 3 },
         TurnEvent::ContextExtended { turn_id: "t1".into() },
         TurnEvent::ContextExtended { turn_id: "t9".into() },
+        TurnEvent::Cancel { turn_id: "t1".into() },
+        TurnEvent::Cancel { turn_id: "t9".into() },
+        TurnEvent::StartBargeIn { barge_in_id: "b1".into() },
+        TurnEvent::StartBargeIn { barge_in_id: "".into() },
+        TurnEvent::BargeInCommitted { barge_in_id: "b1".into(), context_rev: 3 },
+        TurnEvent::BargeInCommitted { barge_in_id: "b1".into(), context_rev: 0 },
+        TurnEvent::BargeInCommitted { barge_in_id: "b9".into(), context_rev: 3 },
+        TurnEvent::StartCompaction { kind: "cooperative".into() },
+        TurnEvent::StartCompaction { kind: "".into() },
+        TurnEvent::CompactionCompleted,
+        TurnEvent::CompactionFailed { reason: "summary failed".into() },
+        TurnEvent::CompactionFailed { reason: "".into() },
         TurnEvent::NeedRebuild { reason: "restart".into() },
         TurnEvent::NeedRebuild { reason: "".into() },
         TurnEvent::Rebuilt,
@@ -101,8 +116,12 @@ fn session_machine_exhaustive_edge_sweep() {
     );
     for event in &events {
         let result = machine.step(&SessionState::Idle, event.clone(), &env);
-        let should_transition =
-            matches!(event, TurnEvent::StartTurn { turn_id, .. } if !turn_id.trim().is_empty());
+        let should_transition = match event {
+            TurnEvent::StartTurn { turn_id, .. } => !turn_id.trim().is_empty(),
+            TurnEvent::StartBargeIn { barge_in_id } => !barge_in_id.trim().is_empty(),
+            TurnEvent::StartCompaction { kind } => !kind.trim().is_empty(),
+            _ => false,
+        };
         assert_eq!(!result.is_rejected(), should_transition, "idle/{event:?}");
     }
 
@@ -156,7 +175,7 @@ fn session_machine_exhaustive_edge_sweep() {
         .filter(|s| s.is_active_turn() && s.turn_id().is_some())
         .cloned()
         .collect::<Vec<_>>();
-    assert_eq!(active_states.len(), 7);
+    assert_eq!(active_states.len(), 9);
     for state in &active_states {
         let stale_events = [
             TurnEvent::Prepared { turn_id: "t9".into() },
@@ -164,6 +183,7 @@ fn session_machine_exhaustive_edge_sweep() {
             TurnEvent::FinalOutcome { turn_id: "t9".into() },
             TurnEvent::ContextCommitted { turn_id: "t9".into(), context_rev: 1 },
             TurnEvent::ContextExtended { turn_id: "t9".into() },
+            TurnEvent::Cancel { turn_id: "t9".into() },
             TurnEvent::Fail { turn_id: Some("t9".into()), reason: "x".into() },
         ];
         for event in stale_events {
@@ -327,8 +347,25 @@ fn session_machine_exhaustive_edge_sweep() {
         .next.clone();
     assert_eq!(idle_again, SessionState::Idle);
 
-    // NeedRebuild from every active phase preserves turn/context correlation.
-    for state in &active_states {
+    // NeedRebuild from every pre-commit/extension active phase preserves
+    // turn/context correlation.
+    let rebuildable_states: Vec<SessionState> = active_states
+        .iter()
+        .filter(|s| {
+            matches!(
+                s,
+                SessionState::Preparing { .. }
+                    | SessionState::Generating { .. }
+                    | SessionState::ToolPending { .. }
+                    | SessionState::ToolRunning { .. }
+                    | SessionState::Finalizing { .. }
+                    | SessionState::ExtendingContext { .. }
+            )
+        })
+        .cloned()
+        .collect();
+    assert_eq!(rebuildable_states.len(), 7);
+    for state in &rebuildable_states {
         let next = machine
             .step(state, TurnEvent::NeedRebuild { reason: "restart".into() }, &env)
             .transition()
@@ -348,8 +385,148 @@ fn session_machine_exhaustive_edge_sweep() {
         }
     }
 
-    // Implemented via harness ensures total transitions/rejections; also make
-    // sure an Idle state never reports a non-reject for non-StartTurn events.
+    // Cooperative cancel transitions from cancellable phases only.
+    let cancelling = machine
+        .step(generating, TurnEvent::Cancel { turn_id: "t1".into() }, &env)
+        .transition()
+        .unwrap()
+        .next
+        .clone();
+    assert_eq!(cancelling, SessionState::Cancelling { turn_id: "t1".into() });
+    for state in [
+        SessionState::Finalizing { turn_id: "t1".into() },
+        SessionState::ExtendingContext { turn_id: "t1".into(), context_rev: 3 },
+        SessionState::Compacting { kind: "cooperative".into() },
+        SessionState::RebuildingContext { reason: "r".into(), turn_id: Some("t1".into()), context_rev: None },
+    ] {
+        let reject = machine
+            .step(&state, TurnEvent::Cancel { turn_id: "t1".into() }, &env)
+            .reject()
+            .cloned();
+        assert!(
+            matches!(reject, Some(TurnReject::NotCancellable { .. })),
+            "{state:?} cancel reject: {reject:?}"
+        );
+    }
+    assert!(matches!(
+        machine
+            .step(
+                &SessionState::BargeInRecording { barge_in_id: "b1".into() },
+                TurnEvent::Cancel { turn_id: "b1".into() },
+                &env,
+            )
+            .reject(),
+        Some(TurnReject::NotCancellable { phase: "barge_in" })
+    ));
+    // Cancelling rejects further phase events; Fail -> Recover returns Idle.
+    assert!(machine
+        .step(
+            &cancelling,
+            TurnEvent::Prepared { turn_id: "t1".into() },
+            &env,
+        )
+        .is_rejected());
+    let cancelled_failed = machine
+        .step(
+            &cancelling,
+            TurnEvent::Fail { turn_id: Some("t1".into()), reason: "cancelled".into() },
+            &env,
+        )
+        .transition()
+        .unwrap()
+        .next
+        .clone();
+    assert!(matches!(cancelled_failed, SessionState::Failed { .. }));
+    assert_eq!(
+        machine
+            .step(&cancelled_failed, TurnEvent::Recover, &env)
+            .transition()
+            .unwrap()
+            .next,
+        SessionState::Idle
+    );
+
+    // Barge-in half-turn record -> extension -> idle.
+    let rec = machine
+        .step(
+            &SessionState::Idle,
+            TurnEvent::StartBargeIn { barge_in_id: "b1".into() },
+            &env,
+        )
+        .transition()
+        .unwrap()
+        .next
+        .clone();
+    assert_eq!(rec, SessionState::BargeInRecording { barge_in_id: "b1".into() });
+    let ext = machine
+        .step(
+            &rec,
+            TurnEvent::BargeInCommitted { barge_in_id: "b1".into(), context_rev: 2 },
+            &env,
+        )
+        .transition()
+        .unwrap()
+        .next
+        .clone();
+    assert_eq!(
+        ext,
+        SessionState::ExtendingContext { turn_id: "b1".into(), context_rev: 2 }
+    );
+    assert_eq!(
+        machine
+            .step(&ext, TurnEvent::ContextExtended { turn_id: "b1".into() }, &env)
+            .transition()
+            .unwrap()
+            .next,
+        SessionState::Idle
+    );
+
+    // Compaction seam: cooperative stop-the-world state accepts only its own
+    // completion/failure events and rejects cancel/barge-in/turn events.
+    let compacting = machine
+        .step(
+            &SessionState::Idle,
+            TurnEvent::StartCompaction { kind: "cooperative".into() },
+            &env,
+        )
+        .transition()
+        .unwrap()
+        .next
+        .clone();
+    assert_eq!(compacting, SessionState::Compacting { kind: "cooperative".into() });
+    assert!(matches!(
+        machine
+            .step(&compacting, TurnEvent::Cancel { turn_id: "t1".into() }, &env)
+            .reject(),
+        Some(TurnReject::NotCancellable { phase: "compacting" })
+    ));
+    assert!(machine
+        .step(&compacting, TurnEvent::StartBargeIn { barge_in_id: "b1".into() }, &env)
+        .is_rejected());
+    assert!(machine
+        .step(&compacting, TurnEvent::StartTurn { turn_id: "t1".into(), entry_id: "e1".into() }, &env)
+        .is_rejected());
+    assert_eq!(
+        machine
+            .step(&compacting, TurnEvent::CompactionCompleted, &env)
+            .transition()
+            .unwrap()
+            .next,
+        SessionState::Idle
+    );
+    let failed = machine
+        .step(
+            &compacting,
+            TurnEvent::CompactionFailed { reason: "bad summary".into() },
+            &env,
+        )
+        .transition()
+        .unwrap()
+        .next
+        .clone();
+    assert!(matches!(failed, SessionState::Failed { .. }));
+
+    // Implemented via harness ensures total transitions/rejections.
     assert!(report.rejected > 0 && report.transitioned > 0);
 }
 

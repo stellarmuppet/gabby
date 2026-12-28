@@ -197,13 +197,31 @@
         handlePlaybackEnded(event.data, 'failed: ' + (event.data.error || ''));
         showError('TTS playback failed: ' + (event.data.error || 'unknown error'));
         break;
+      case 'session.switch_applied':
+        if (state.view && event.session_id === state.view.session_id) {
+          const target = event.data.to_session_id;
+          attachNewSession(state.selectedPersona, target).catch((e) => showError(e.message));
+        }
+        break;
+      case 'session.switch_failed':
+        showError('session switch failed: ' + (event.data.error || 'unknown error'));
+        break;
+      case 'barge_in.failed':
+        showError('barge-in failed: ' + (event.data.reason || event.data.error || 'unknown'));
+        break;
+      case 'barge_in.cancelled':
+        showError('barge-in cancelled: ' + (event.data.reason || 'cancelled'));
+        break;
       default:
         break;
     }
     const refreshTypes = [
       'turn.phase', 'turn.completed', 'turn.failed', 'turn.cancelled', 'response.final',
       'context.committed', 'context.rebuilt', 'context.rebuilding', 'checkpoint.pinned',
-      'session.switch_applied', 'surface.switched', 'surface.bound', 'feedback.cue',
+      'session.switch_requested', 'session.switch_applied', 'session.switch_failed',
+      'surface.switched', 'surface.bound', 'feedback.cue',
+      'barge_in.requested', 'barge_in.started', 'barge_in.recorded', 'barge_in.cancelled',
+      'barge_in.failed', 'interrupt.requested', 'turn.cancel_requested', 'turn.cancel_scope',
       'transcript.revised', 'utterance.captured', 'utterance.queued', 'utterance.cancelled',
       'utterance.coalesced', 'utterance.completed', 'capture.started', 'capture.committed',
       'capture.aborted', 'capture.timeout', 'capture.disconnected', 'capture.failed',
@@ -384,6 +402,12 @@
     command({ command: 'session_list', persona_id: personaId }).then((list) => {
       state.sessions = list || [];
       renderSessions();
+      // Multiple-persona switching via the public Attach protocol: when the
+      // selected persona differs from the attached session's persona, attach
+      // to its first session (if any).
+      if (state.sessions.length && (!state.view || state.view.persona_id !== personaId)) {
+        attachSession(state.sessions[0].session_id);
+      }
     }).catch((e) => showError(e.message));
   }
 
@@ -430,12 +454,35 @@
     }
   }
 
+  async function attachNewSession(personaId, sessionId) {
+    const resp = await attach(personaId, sessionId);
+    state.view = resp.view;
+    state.selectedPersona = resp.view.persona_id;
+    state.events = (resp.replay && resp.replay.length ? resp.replay.slice() : []).concat(resp.view.last_events || []);
+    state.events.sort((a, b) => a.rev - b.rev);
+    if (state.events.length > 300) state.events = state.events.slice(-300);
+    await refreshSnapshotAndSessions();
+    refreshCatalog();
+    refreshStats();
+  }
+
   async function attachSession(sessionId) {
     if (!state.selectedPersona) { showError('Select a persona first'); return; }
     try {
+      if (state.view && state.view.persona_id !== state.selectedPersona) {
+        // Switching personas uses a fresh public attach (replaces the lock).
+        await attachNewSession(state.selectedPersona, sessionId);
+        return;
+      }
       if (state.view && state.view.session_id !== sessionId) {
-        // Explicit public session.switch on the locked connection.
-        await command({ command: 'session_switch', session_id: sessionId, surface_id: SURFACE_ID });
+        // Explicit public session.switch on the locked connection; if a turn
+        // is active the server returns a pending switch and applies it at the
+        // Idle boundary (the session.switch_applied event re-attaches here).
+        const res = await command({ command: 'session_switch', session_id: sessionId, surface_id: SURFACE_ID });
+        if (res && res.pending) {
+          showError('Switch pending: waiting for current turn to finish (cancel turn first if desired)');
+          return;
+        }
         state.events = [];
         await refreshSnapshotAndSessions();
         return;
@@ -488,12 +535,14 @@
       turnStatus.className = 'warn';
       $('turn-detail').textContent = 'turn ' + t.turn_id + ' · phase ' + t.phase + ' · step ' + t.step +
         (t.tool ? ' · tool ' + t.tool : '') + ' · utterance ' + t.utterance_id +
-        (view.pending_switch ? ' · pending switch → ' + view.pending_switch : '');
+        (view.pending_switch ? ' · pending switch → ' + view.pending_switch : '') +
+        (view.pending_barge_in ? ' · pending barge-in ' + view.pending_barge_in.barge_in_id : '');
       $('cancel-turn').disabled = false;
     } else {
       turnStatus.textContent = view.compaction ? 'compacting' : 'idle';
       turnStatus.className = 'ok';
-      $('turn-detail').textContent = view.pending_switch ? 'pending switch → ' + view.pending_switch : 'No active turn.';
+      $('turn-detail').textContent = (view.pending_switch ? 'pending switch → ' + view.pending_switch : 'No active turn.') +
+        (view.pending_barge_in ? ' · pending barge-in ' + view.pending_barge_in.barge_in_id : '');
       $('cancel-turn').disabled = true;
     }
     $('settings-summary').textContent = 'session metadata: ' + JSON.stringify(view.metadata || {});
@@ -1046,10 +1095,44 @@
   $('send-turn-text').onclick = sendTurnText;
   $('turn-text').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendTurnText(); });
   $('cancel-turn').onclick = () => {
-    command({ command: 'turn_cancel', reason: 'debug ui' })
+    command({
+      command: 'turn_cancel',
+      reason: 'debug ui',
+      cancel_queued_group: $('cancel-queued-group').checked,
+    })
       .then(() => refreshSnapshotAndSessions())
       .catch((e) => showError(e.message));
   };
+  $('interrupt-turn').onclick = () => {
+    command({
+      command: 'interrupt',
+      reason: 'debug ui',
+      cancel_queued_group: $('cancel-queued-group').checked,
+    }).then((res) => {
+      if (res && res.partial) {
+        showError('Interrupt partial: ' + (res.reason || 'non-cancellable phase finished'));
+      }
+      refreshSnapshotAndSessions();
+    }).catch((e) => showError(e.message));
+  };
+  $('barge-in-send').onclick = () => {
+    if (!state.view) { showError('Attach to a session first'); return; }
+    const text = $('barge-in-text').value.trim();
+    if (!text) { showError('Barge-in text required'); return; }
+    ensureAudio();
+    command({
+      command: 'barge_in',
+      text,
+      cancel_queued_group: $('cancel-queued-group').checked,
+    }).then((res) => {
+      $('barge-in-text').value = '';
+      if (res && res.queued_after_commit) {
+        showError('Barge-in queued after current committed turn (commit race: after_commit)');
+      }
+      refreshSnapshotAndSessions();
+    }).catch((e) => showError(e.message));
+  };
+  $('barge-in-text').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('barge-in-send').click(); });
   $('apply-settings').onclick = applySessionSettings;
   $('clear-settings').onclick = clearSessionSettings;
   $('playback-muted').onchange = (e) => {

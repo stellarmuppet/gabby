@@ -44,6 +44,15 @@ pub enum SessionState {
         turn_id: String,
         context_rev: u64,
     },
+    Cancelling {
+        turn_id: String,
+    },
+    BargeInRecording {
+        barge_in_id: String,
+    },
+    Compacting {
+        kind: String,
+    },
     RebuildingContext {
         reason: String,
         turn_id: Option<String>,
@@ -65,6 +74,9 @@ impl SessionState {
             SessionState::ToolRunning { .. } => "tool_running",
             SessionState::Finalizing { .. } => "finalizing",
             SessionState::ExtendingContext { .. } => "extending_context",
+            SessionState::Cancelling { .. } => "cancelling",
+            SessionState::BargeInRecording { .. } => "barge_in",
+            SessionState::Compacting { .. } => "compacting",
             SessionState::RebuildingContext { .. } => "rebuilding_context",
             SessionState::Failed { .. } => "failed",
         }
@@ -78,7 +90,10 @@ impl SessionState {
             | SessionState::ToolPending { turn_id, .. }
             | SessionState::ToolRunning { turn_id, .. }
             | SessionState::Finalizing { turn_id }
-            | SessionState::ExtendingContext { turn_id, .. } => Some(turn_id),
+            | SessionState::ExtendingContext { turn_id, .. }
+            | SessionState::Cancelling { turn_id } => Some(turn_id),
+            SessionState::BargeInRecording { barge_in_id } => Some(barge_in_id),
+            SessionState::Compacting { .. } => None,
             SessionState::RebuildingContext { turn_id, .. }
             | SessionState::Failed { turn_id, .. } => turn_id.as_deref(),
         }
@@ -97,6 +112,8 @@ impl SessionState {
                 | SessionState::ToolRunning { .. }
                 | SessionState::Finalizing { .. }
                 | SessionState::ExtendingContext { .. }
+                | SessionState::Cancelling { .. }
+                | SessionState::BargeInRecording { .. }
         )
     }
 }
@@ -132,6 +149,23 @@ pub enum TurnEvent {
     ContextExtended {
         turn_id: String,
     },
+    Cancel {
+        turn_id: String,
+    },
+    StartBargeIn {
+        barge_in_id: String,
+    },
+    BargeInCommitted {
+        barge_in_id: String,
+        context_rev: u64,
+    },
+    StartCompaction {
+        kind: String,
+    },
+    CompactionCompleted,
+    CompactionFailed {
+        reason: String,
+    },
     NeedRebuild {
         reason: String,
     },
@@ -154,9 +188,17 @@ impl TurnEvent {
             | TurnEvent::FinishToolCall { turn_id, .. }
             | TurnEvent::FinalOutcome { turn_id }
             | TurnEvent::ContextCommitted { turn_id, .. }
-            | TurnEvent::ContextExtended { turn_id } => Some(turn_id),
+            | TurnEvent::ContextExtended { turn_id }
+            | TurnEvent::Cancel { turn_id } => Some(turn_id),
+            TurnEvent::StartBargeIn { barge_in_id }
+            | TurnEvent::BargeInCommitted { barge_in_id, .. } => Some(barge_in_id),
             TurnEvent::Fail { turn_id, .. } => turn_id.as_deref(),
-            TurnEvent::NeedRebuild { .. } | TurnEvent::Rebuilt | TurnEvent::Recover => None,
+            TurnEvent::NeedRebuild { .. }
+            | TurnEvent::Rebuilt
+            | TurnEvent::Recover
+            | TurnEvent::StartCompaction { .. }
+            | TurnEvent::CompactionCompleted
+            | TurnEvent::CompactionFailed { .. } => None,
         }
     }
 
@@ -170,6 +212,12 @@ impl TurnEvent {
             TurnEvent::FinalOutcome { .. } => "final_outcome",
             TurnEvent::ContextCommitted { .. } => "context_committed",
             TurnEvent::ContextExtended { .. } => "context_extended",
+            TurnEvent::Cancel { .. } => "cancel",
+            TurnEvent::StartBargeIn { .. } => "start_barge_in",
+            TurnEvent::BargeInCommitted { .. } => "barge_in_committed",
+            TurnEvent::StartCompaction { .. } => "start_compaction",
+            TurnEvent::CompactionCompleted => "compaction_completed",
+            TurnEvent::CompactionFailed { .. } => "compaction_failed",
             TurnEvent::NeedRebuild { .. } => "need_rebuild",
             TurnEvent::Rebuilt => "rebuilt",
             TurnEvent::Fail { .. } => "fail",
@@ -209,6 +257,9 @@ pub enum TurnReject {
     ToolCallMismatch {
         expected: String,
         got: String,
+    },
+    NotCancellable {
+        phase: &'static str,
     },
 }
 
@@ -551,6 +602,142 @@ impl StateMachine for SessionMachine {
                         TurnAction::EmitPhase { phase: "idle" },
                         TurnAction::EmitIdle,
                     ],
+                )
+            }
+            (
+                SessionState::Preparing { .. }
+                | SessionState::Generating { .. }
+                | SessionState::ToolPending { .. }
+                | SessionState::ToolRunning { .. },
+                TurnEvent::Cancel { turn_id },
+            ) => {
+                if let Some(current) = state.turn_id() {
+                    if current != turn_id {
+                        return stray_stale(state, &turn_id);
+                    }
+                }
+                if turn_id.trim().is_empty() {
+                    return StepResult::rejected(
+                        state.clone(),
+                        TurnReject::InvalidArgument {
+                            event: "cancel",
+                            reason: "turn_id must not be empty".to_string(),
+                        },
+                    );
+                }
+                StepResult::transitioned(
+                    SessionState::Cancelling { turn_id },
+                    vec![TurnAction::EmitPhase {
+                        phase: "cancelling",
+                    }],
+                )
+            }
+            (
+                SessionState::Finalizing { .. }
+                | SessionState::ExtendingContext { .. }
+                | SessionState::BargeInRecording { .. }
+                | SessionState::Compacting { .. }
+                | SessionState::RebuildingContext { .. },
+                TurnEvent::Cancel { .. },
+            ) => StepResult::rejected(
+                state.clone(),
+                TurnReject::NotCancellable {
+                    phase: state.phase(),
+                },
+            ),
+            (SessionState::Idle, TurnEvent::StartBargeIn { barge_in_id }) => {
+                if barge_in_id.trim().is_empty() {
+                    return StepResult::rejected(
+                        state.clone(),
+                        TurnReject::InvalidArgument {
+                            event: "start_barge_in",
+                            reason: "barge_in_id must not be empty".to_string(),
+                        },
+                    );
+                }
+                StepResult::transitioned(
+                    SessionState::BargeInRecording { barge_in_id },
+                    vec![TurnAction::EmitPhase {
+                        phase: "barge_in",
+                    }],
+                )
+            }
+            (
+                SessionState::BargeInRecording { .. },
+                TurnEvent::BargeInCommitted {
+                    barge_in_id,
+                    context_rev,
+                },
+            ) => {
+                if let Some(current) = state.turn_id() {
+                    if current != barge_in_id {
+                        return stray_stale(state, &barge_in_id);
+                    }
+                }
+                if context_rev == 0 {
+                    return StepResult::rejected(
+                        state.clone(),
+                        TurnReject::InvalidArgument {
+                            event: "barge_in_committed",
+                            reason: "context_rev must be >= 1".to_string(),
+                        },
+                    );
+                }
+                StepResult::transitioned(
+                    SessionState::ExtendingContext {
+                        turn_id: barge_in_id,
+                        context_rev,
+                    },
+                    vec![
+                        TurnAction::EmitPhase {
+                            phase: "extending_context",
+                        },
+                        TurnAction::ExtendContext,
+                    ],
+                )
+            }
+            (SessionState::Idle, TurnEvent::StartCompaction { kind }) => {
+                if kind.trim().is_empty() {
+                    return StepResult::rejected(
+                        state.clone(),
+                        TurnReject::InvalidArgument {
+                            event: "start_compaction",
+                            reason: "kind must not be empty".to_string(),
+                        },
+                    );
+                }
+                StepResult::transitioned(
+                    SessionState::Compacting { kind },
+                    vec![TurnAction::EmitPhase {
+                        phase: "compacting",
+                    }],
+                )
+            }
+            (SessionState::Compacting { .. }, TurnEvent::CompactionCompleted) => {
+                StepResult::transitioned(
+                    SessionState::Idle,
+                    vec![
+                        TurnAction::EmitPhase { phase: "idle" },
+                        TurnAction::EmitIdle,
+                    ],
+                )
+            }
+            (SessionState::Compacting { .. }, TurnEvent::CompactionFailed { reason }) => {
+                if reason.trim().is_empty() {
+                    return StepResult::rejected(
+                        state.clone(),
+                        TurnReject::InvalidArgument {
+                            event: "compaction_failed",
+                            reason: "reason must not be empty".to_string(),
+                        },
+                    );
+                }
+                StepResult::transitioned(
+                    SessionState::Failed {
+                        turn_id: None,
+                        reason,
+                    },
+                    vec![TurnAction::EmitTurnFailed],
                 )
             }
             (

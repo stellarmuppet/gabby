@@ -53,4 +53,6 @@ pub struct SessionView {
     pub pending_switch: Option<String>,
     #[serde(default)]
     pub metadata: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_barge_in: Option<Value>,
 }

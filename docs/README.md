@@ -17,6 +17,10 @@
   health check.
 - [`control-channel.md`](control-channel.md) — M2 versioned control schema and
   innermost streaming control-channel codec.
+- [`barge-in-switching.md`](barge-in-switching.md) — M5 cooperative
+  cancellation scopes, interrupt/barge-in (pre/post-commit races), finish-turn
+  session switching with surface Switching transaction, fork-at-rev/bootstrap,
+  multi-persona switching, UI additions, tests/live smoke.
 - [`turn-loop.md`](turn-loop.md) — M4 session/turn/context state machine,
   queue consumption, prompt assembly, control/tool outcomes, feedback catalog,
   TTS speech actor, canonical commit + `<context-ack/>` extension/rebuild,

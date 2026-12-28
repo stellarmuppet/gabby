@@ -217,6 +217,7 @@ struct FakeState {
     transcribe_error: Option<(u16, Value)>,
     transcribe_delay_ms: u64,
     speech_pcm: Vec<u8>,
+    speech_delay_ms: u64,
     speech_error: Option<(u16, Value)>,
     status_deployments: Vec<Value>,
     status_error: Option<(u16, Value)>,
@@ -247,6 +248,7 @@ impl Default for FakeState {
             transcribe_error: None,
             transcribe_delay_ms: 0,
             speech_pcm: vec![0u8, 0, 1, 0],
+            speech_delay_ms: 0,
             speech_error: None,
             status_deployments: Vec::new(),
             status_error: None,
@@ -347,6 +349,12 @@ impl FakeLoom {
 
     pub fn set_speech_error(&self, status: u16, body: Value) {
         self.state.lock().unwrap().speech_error = Some((status, body));
+    }
+
+    /// Delay SSE audio delta delivery after response headers (lets tests hold
+    /// an active playback open to exercise interrupt/barge-in).
+    pub fn set_speech_delay(&self, delay_ms: u64) {
+        self.state.lock().unwrap().speech_delay_ms = delay_ms;
     }
 
     pub fn set_status_deployments(&self, deployments: Vec<Value>) {
@@ -896,10 +904,14 @@ fn handle_speech(
         return write_json(&mut stream, status, &err_body);
     }
     let pcm = locked.speech_pcm.clone();
+    let delay_ms = locked.speech_delay_ms;
     drop(locked);
     let sse = body.get("stream_format").and_then(Value::as_str) == Some("sse");
     if sse {
         write_sse_start(&mut stream)?;
+        if delay_ms > 0 {
+            thread::sleep(Duration::from_millis(delay_ms));
+        }
         let frames = (pcm.len() / 2) as u64;
         let encoded = base64::engine::general_purpose::STANDARD.encode(&pcm);
         let delta = json!({

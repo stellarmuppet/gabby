@@ -377,6 +377,9 @@ async fn http_static_health_protocol_and_public_ui_only() {
     for needle in [
         "turn_text",
         "turn_cancel",
+        "interrupt",
+        "barge_in",
+        "session.switch_applied",
         "session_fork",
         "session_bootstrap",
         "session_settings",

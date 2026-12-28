@@ -1,8 +1,9 @@
 # Repository layout
 
 Created 2026-12-27 as the fresh owned repo `stellarmuppet/gabby`
-(`sources/gabby`); M0 foundation landed 2026-12-28 (task `sw-ec0.1`) and M1
-persona/session store landed 2026-12-28 (`sw-ec0.2`).
+(`sources/gabby`); M0 foundation landed 2026-12-28 (`sw-ec0.1`), M1
+persona/session store (`sw-ec0.2`), and M2 Loom backend port + control-channel
+codec (`sw-ec0.3`).
 
 ## Layout
 
@@ -15,14 +16,15 @@ src/                                      unified Rust library `//src:gabby`
   lib.rs                                  crate root and module map
   config/                                 settings (config.toml/aliases), home layout, JSONL logging
   core/                                   state-machine trait, exhaustive harness, JobMachine
-  control/                                control-channel codec placeholder (M2)
+  control/                                schema-driven v1 control-channel codec, line discipline
   protocol/                               v1 history/session-log JSONL record schemas; public protocol later
   store/                                  persona SQLite schema/migrations, session files/snapshots,
                                           utterances/revisions/artifacts, queue/turns/tool/feedback, recovery
-  loom/                                   LoomBackend port placeholder (M2+)
+  loom/                                   LoomBackend port, HTTP/SSE adapter, alias registry, cache/checkpoint
+                                          manager, canonical history renderer, SSE parser, fake Loom fixture
   daemons/                                event-driven actors placeholder (M3+)
-bin/                                      `gabbyd` daemon skeleton + `gabby` admin/inspection CLI
-tests/                                    config/logging/state-machine/store tests + skeleton test
+bin/                                      `gabbyd` daemon skeleton + `gabby` admin/inspection/health CLI
+tests/                                    config/logging/state-machine/store/control/loom tests + skeleton test
 web/                                      debug-quality UI static skeleton (public protocol only)
 docs/                                     design snapshot, build, state-machines, skeleton notes
 scripts/ci.sh                             Bazel build/test + version smoke checks
@@ -34,7 +36,8 @@ module/API first; later milestones may split Bazel library targets where it
 enforces boundaries (e.g. `loom` port vs HTTP adapter vs future in-process
 adapter). Third-party crates are limited to the confirmed base capability list
 in `docs/build.md`; M0 wired serde/serde_json/toml/thiserror/time/clap/tracing/
-tracing-subscriber/tempfile; M1 added approved rusqlite (bundled), uuid, sha2.
+tracing-subscriber/tempfile; M1 added rusqlite (bundled), uuid, sha2; M2 added
+tokio, reqwest (no TLS), futures-util, base64.
 
 ## Verify
 
@@ -45,7 +48,7 @@ cd /home/stella/media-hub-ws/sources/gabby
 /home/stella/media-hub-ws/programs/hrx-system-tools/bin/bazel test //...
 ```
 
-Expected: `//tests:{skeleton,config,logging,state_machine,store_schema,store_session,store_data}_test`
+Expected: `//tests:{skeleton,config,logging,state_machine,store_schema,store_session,store_data,control_codec,loom_render,loom_http,loom_cache}_test`
 pass;
 `//bin:gabbyd` and `//bin:gabby` build and report `--version` `0.1.0`. The
 persistent `loom-serve-live.service` on `127.0.0.1:8080` is the local Gabby

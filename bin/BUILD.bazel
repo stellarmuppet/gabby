@@ -26,5 +26,6 @@ rust_binary(
         "@crates//clap",
         "@crates//serde",
         "@crates//serde_json",
+        "@crates//tokio",
     ],
 )

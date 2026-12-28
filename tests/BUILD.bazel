@@ -77,3 +77,45 @@ rust_test(
         "@crates//tempfile",
     ],
 )
+
+rust_test(
+    name = "control_codec_test",
+    srcs = ["control_codec_test.rs"],
+    edition = "2021",
+    deps = [
+        "//src:gabby",
+        "@crates//serde_json",
+    ],
+)
+
+rust_test(
+    name = "loom_render_test",
+    srcs = ["loom_render_test.rs"],
+    edition = "2021",
+    deps = [
+        "//src:gabby",
+        "@crates//serde_json",
+    ],
+)
+
+rust_test(
+    name = "loom_http_test",
+    srcs = ["loom_http_test.rs"],
+    edition = "2021",
+    deps = [
+        "//src:gabby",
+        "@crates//serde_json",
+        "@crates//tokio",
+    ],
+)
+
+rust_test(
+    name = "loom_cache_test",
+    srcs = ["loom_cache_test.rs"],
+    edition = "2021",
+    deps = [
+        "//src:gabby",
+        "@crates//serde_json",
+        "@crates//tokio",
+    ],
+)

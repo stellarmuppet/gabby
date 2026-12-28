@@ -55,6 +55,27 @@ crate.spec(
     features = ["v4", "serde"],
 )
 crate.spec(package = "sha2", version = "0.11.3")
+# M2: Loom HTTP/SSE adapter + cache manager (approved base list: tokio,
+# reqwest client, futures-util, base64 for SSE speech chunks; local HTTP only,
+# no TLS features).
+crate.spec(
+    package = "tokio",
+    version = "1.55.1",
+    features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros", "fs"],
+)
+crate.spec(
+    package = "reqwest",
+    version = "0.13.5",
+    default_features = False,
+    features = ["json", "stream", "multipart"],
+)
+crate.spec(
+    package = "futures-util",
+    version = "0.3.34",
+    default_features = False,
+    features = ["sink", "std"],
+)
+crate.spec(package = "base64", version = "0.23.1")
 crate.from_specs(
     name = "crates",
     cargo_lockfile = "//:Cargo.Bazel.lock",

@@ -12,6 +12,11 @@
 - [`store.md`](store.md) — M1 persona/session store: SQLite schema,
   in-database schema version + migrations, history/log v1 records, snapshots,
   fork/bootstrap/queue/recovery, CLI.
+- [`loom.md`](loom.md) — M2 LoomBackend port + HTTP/SSE adapter, aliases,
+  canonical history renderer, cache/checkpoint manager, fake fixture, live
+  health check.
+- [`control-channel.md`](control-channel.md) — M2 versioned control schema and
+  innermost streaming control-channel codec.
 - [`skeleton.md`](skeleton.md) — repository layout and verification.
 
 Workspace goal prompt: `/home/stella/media-hub-ws/docs/goals/gabby.md`.

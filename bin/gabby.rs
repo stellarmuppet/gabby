@@ -15,6 +15,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use gabby::config::{GabbyConfig, GabbyPaths, ModelAlias, resolve_home_from_env};
+use gabby::loom::{LoomBackend, LoomHttpClient};
 use gabby::protocol::records::{HistoryRecord, SessionEvent};
 use gabby::store::{
     BootstrapSeed, BootstrapSessionRequest, ContextRevision, CreateSessionRequest,
@@ -78,6 +79,8 @@ struct Cli {
 enum Commands {
     /// Show daemon/home/config status (M0 skeleton)
     Status,
+    /// Check Loom health/readiness for all configured model aliases
+    Health,
     /// Database schema maintenance
     Db {
         #[command(subcommand)]
@@ -241,6 +244,7 @@ fn main() {
 fn dispatch(cli: &Cli) -> Result<(), CliFailure> {
     match &cli.command {
         Commands::Status => run_status(cli),
+        Commands::Health => run_health(cli),
         Commands::Db { command } => run_db(cli, command),
         Commands::Persona { command } => run_persona(cli, command),
         Commands::Session { command } => run_session(cli, command),
@@ -357,6 +361,71 @@ fn run_status(cli: &Cli) -> Result<(), CliFailure> {
         println!("log: {}", report.paths.daemon_log.display());
         println!("socket: {}", report.paths.socket_path.display());
         println!("personas: {}", report.paths.personas_dir.display());
+    }
+    Ok(())
+}
+
+fn run_health(cli: &Cli) -> Result<(), CliFailure> {
+    let paths = resolve_paths(cli)?;
+    let loaded = GabbyConfig::load(cli.config.as_deref(), &paths.config_file())
+        .map_err(|e| CliFailure::usage(e.to_string()))?;
+    loaded
+        .config
+        .validate_daemon()
+        .map_err(|e| CliFailure::runtime(format!("invalid daemon config: {e}")))?;
+    let client = LoomHttpClient::from_config(&loaded.config)
+        .map_err(|e| CliFailure::runtime(e.to_string()))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CliFailure::runtime(format!("failed to start async runtime: {e}")))?;
+    let health = runtime
+        .block_on(client.health())
+        .map_err(|e| CliFailure::runtime(format!("Loom health check failed: {e}")))?;
+    if cli.json {
+        print_json(&health)?;
+    } else {
+        for (endpoint, deployments) in &health.endpoints {
+            println!("endpoint: {endpoint}");
+            for deployment in deployments {
+                println!(
+                    "  deployment: {} registration={}{}{}",
+                    deployment.id,
+                    deployment.registration,
+                    deployment
+                        .device
+                        .as_ref()
+                        .map(|d| format!(" device={d}"))
+                        .unwrap_or_default(),
+                    deployment
+                        .pool
+                        .as_ref()
+                        .map(|p| format!(" pool={p}"))
+                        .unwrap_or_default()
+                );
+            }
+        }
+        for alias in health.aliases.values() {
+            println!(
+                "alias {} -> {} (preset {}) {}",
+                alias.alias,
+                alias.deployment,
+                alias.preset,
+                if alias.ready {
+                    "ready".to_string()
+                } else {
+                    format!(
+                        "NOT READY ({})",
+                        alias.registration.as_deref().unwrap_or("missing")
+                    )
+                }
+            );
+        }
+    }
+    if !health.all_aliases_ready {
+        return Err(CliFailure::runtime(
+            "not all configured model aliases are ready",
+        ));
     }
     Ok(())
 }

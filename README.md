@@ -5,16 +5,18 @@ interaction with a local LLM (`chat` alias via `loom-serve`) and utterance-level
 speech models. It is an owned `stellarmuppet` project, written in Rust as a
 single unified Bazel codebase laid out like a C++ project.
 
-Current status: **M1 persona/session store** done after **M0 foundation**
-(epic `sw-ec0`, `sw-ec0.1`–`sw-ec0.2`): M0 dependency gate, config/home
-layout, canonical JSONL logging, CLI/daemon skeleton, pure state-machine
-runtime/trait + exhaustive edge-test harness; M1 per-persona SQLite store
-(`persona.db`, in-database schema version + `gabby db upgrade` migrations,
-daemon schema hard-fail), session files/snapshots, history/log v1 records,
-utterances/immutable transcript revisions/audio artifacts, durable
-`session_queue`, context revisions, fork-at-any-rev + context-blob/summary
-bootstrap plumbing, crash recovery, multi-persona CLI. The design snapshot is
-`docs/design.md`; the canonical design lives in the workspace at
+Current status: **M2 Loom backend port + control-channel codec** done after
+**M0 foundation** and **M1 persona/session store** (epic `sw-ec0`,
+`sw-ec0.1`–`sw-ec0.3`): M0 dependency gate/config/home/JSONL logging/CLI/daemon
+skeleton/state-machine harness; M1 per-persona SQLite store (in-database schema
+version + `gabby db upgrade`, daemon hard-fail), session files/snapshots,
+history/log v1 records, utterances/revisions/artifacts, durable queue, context
+revisions, fork/bootstrap/checkpoint hooks, crash recovery; M2 `LoomBackend`
+port + HTTP/SSE adapter, logical model alias resolution, canonical history
+renderer, session/checkpoint cache manager with explicit `RebuildingContext`
+recovery, schema-driven streaming control-channel codec (fail-closed, no
+regex), fake Loom fixture, and `gabby health` live readiness check. The design
+snapshot is `docs/design.md`; the canonical design lives in the workspace at
 `/home/stella/media-hub-ws/docs/design/gabby.md`.
 
 ## Quick start
@@ -35,6 +37,7 @@ cp config.example.toml ~/.gabby/config.toml
 ./bazel-bin/bin/gabbyd --version
 ./bazel-bin/bin/gabbyd --check            # validates config, creates private home layout + logs/gabbyd.jsonl
 ./bazel-bin/bin/gabby status              # human-friendly status (add --json for machines)
+./bazel-bin/bin/gabby --config config.example.toml health  # Loom alias readiness via /v1/status
 ```
 
 `GABBY_HOME` overrides the home directory (default `~/.gabby`), `--home DIR`
@@ -130,5 +133,9 @@ Canonical log record schema (`logs/gabbyd.jsonl`, `v: 1`): RFC3339 `ts`,
   pattern, harness, reference machine
 - [docs/store.md](docs/store.md) — persona/session SQLite schema, migrations,
   JSONL records, fork/bootstrap/queue/recovery APIs, M1 CLI
+- [docs/loom.md](docs/loom.md) — LoomBackend port, HTTP/SSE adapter, alias
+  resolution, cache/checkpoint manager, history renderer, fake fixture, health
+- [docs/control-channel.md](docs/control-channel.md) — versioned v1 control
+  schema, streaming decoder, escaping/fail-closed rules, line discipline
 - [docs/skeleton.md](docs/skeleton.md) — repository layout and verification
 - License: Apache-2.0 (`LICENSE`, `NOTICE`)
